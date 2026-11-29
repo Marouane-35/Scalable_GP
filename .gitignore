@@ -1,0 +1,10 @@
+*.o
+*.a
+*.so
+*.pyd
+build/
+__pycache__/
+.ipynb_checkpoints/
+results/
+H2Pack-master/lib/
+H2Pack-master/include/

@@ -1,0 +1,10 @@
+.git
+**/*.o
+**/*.a
+**/*.so
+**/*.pyd
+**/build
+**/__pycache__
+results
+H2Pack-master/include
+H2Pack-master/lib

@@ -1,0 +1,27 @@
+{
+  "name": "H2Pack GP (H2Pack modifié + pyh2pack)",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb"
+  },
+  "postCreateCommand": "MARCH=x86-64-v3 bash scripts/build.sh",
+  "remoteEnv": {
+    "PYTHONPATH": "${containerWorkspaceFolder}/H2Pack-master/pyh2pack:${containerWorkspaceFolder}",
+    "OMP_NUM_THREADS": "2"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-toolsai.jupyter"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/opt/venv/bin/python"
+      }
+    }
+  }
+}

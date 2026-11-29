@@ -1,0 +1,478 @@
+diff --git a/H2Pack-master/src/H2Pack_build_with_sample_point.c b/H2Pack-master/src/H2Pack_build_with_sample_point.c
+index 394b068..4fb54fd 100644
+--- a/H2Pack-master/src/H2Pack_build_with_sample_point.c
++++ b/H2Pack-master/src/H2Pack_build_with_sample_point.c
+@@ -14,6 +14,64 @@
+ #include "H2Pack_utils.h"
+ #include "utils.h"
+ 
++// ==========================================================================================
++// Nouvelle méthode des sample points (portage, phase 2, 28/11/2026), arbres pca / apd / 2means
++// seulement (l'arbre box garde la méthode d'origine) :
++//   (1) H2P_SAMPLE_FPS=1 (défaut) : les points choisis par la grille d'ancres sont remplacés par le
++//       même nombre de points choisis par farthest point sampling (départ : point le plus proche du
++//       barycentre, puis à chaque fois le point le plus éloigné des points déjà choisis) ;
++//   (2) H2P_SAMPLE_VERIF=1 (défaut) : chaque base est construite à la tolérance demandée (sans le
++//       facteur 1e-2), puis testée sur 100 points du vrai champ lointain du nœud ; si l'erreur dépasse
++//       la tolérance, on ajoute aux sample points les 50 points de contrôle les plus mal représentés,
++//       on multiplie la tolérance de coupe par 0,3 et on recommence (au plus 8 fois).
++// H2P_SAMPLE_FPS=0 H2P_SAMPLE_VERIF=0 redonne la méthode d'origine (grille d'ancres, facteur 1e-2).
++// ==========================================================================================
++static int h2p_sp_fps = 0;
++
++// Remplace sample_idx par nsel indices choisis par FPS parmi les colonnes de coord (pt_dim x npt)
++static void H2P_fps_select(const int pt_dim, H2P_dense_mat_p coord, const int nsel, H2P_int_vec_p sample_idx)
++{
++    int npt = coord->ncol, ld = coord->ld;
++    DTYPE *X = coord->data;
++    DTYPE *dmin = (DTYPE *) malloc(sizeof(DTYPE) * npt);
++    DTYPE *ctr  = (DTYPE *) malloc(sizeof(DTYPE) * pt_dim);
++    for (int k = 0; k < pt_dim; k++)
++    {
++        DTYPE s = 0.0;
++        for (int j = 0; j < npt; j++) s += X[k * ld + j];
++        ctr[k] = s / (DTYPE) npt;
++    }
++    int first = 0;
++    DTYPE best = 1e300;
++    for (int j = 0; j < npt; j++)
++    {
++        DTYPE d2 = 0.0;
++        for (int k = 0; k < pt_dim; k++) { DTYPE t = X[k * ld + j] - ctr[k]; d2 += t * t; }
++        if (d2 < best) { best = d2; first = j; }
++    }
++    H2P_int_vec_set_capacity(sample_idx, nsel);
++    int cnt = 0, cur = first;
++    for (int j = 0; j < npt; j++) dmin[j] = 1e300;
++    while (cnt < nsel)
++    {
++        sample_idx->data[cnt++] = cur;
++        int nxt = cur;
++        DTYPE far_d = -1.0;
++        for (int j = 0; j < npt; j++)
++        {
++            DTYPE d2 = 0.0;
++            for (int k = 0; k < pt_dim; k++) { DTYPE t = X[k * ld + j] - X[k * ld + cur]; d2 += t * t; }
++            if (d2 < dmin[j]) dmin[j] = d2;
++            if (dmin[j] > far_d) { far_d = dmin[j]; nxt = j; }
++        }
++        if (far_d <= 0.0) break;                          // tous les points restants sont déjà choisis
++        cur = nxt;
++    }
++    sample_idx->length = cnt;
++    free(dmin);
++    free(ctr);
++}
++
+ // Calculate the size of the minimal enclosing box for a point cluster
+ // Input parameters:
+ //   pt_dim : Point dimensions
+@@ -240,6 +298,9 @@ void H2P_select_cluster_sample(
+     free(sample_idx_flag);
+     free(dist2_buf);
+     H2P_dense_mat_destroy(&anchor_coord_);
++    // Nouvelle méthode : même nombre de points, choisis par FPS au lieu de la grille d'ancres
++    if (h2p_sp_fps && sample_idx_cnt > 0 && sample_idx_cnt < npt)
++        H2P_fps_select(pt_dim, coord, sample_idx_cnt, sample_idx);
+ }
+ 
+ int H2P_select_sample_point_r(
+@@ -421,6 +482,9 @@ void H2P_select_sample_point(
+ 
+     int select_sp_alg = 0;
+     GET_ENV_INT_VAR(select_sp_alg, "H2P_SELECT_SP_ALG", "select_sp_alg", 1, 0, 1);
++    int use_fps = 1;
++    GET_ENV_INT_VAR(use_fps, "H2P_SAMPLE_FPS", "sample_fps", 1, 0, 1);
++    h2p_sp_fps = use_fps && H2P_TREE_IS_BALL(h2pack->tree_type);
+ 
+     // 1. Allocate temporary arrays and output arrays
+     H2P_int_vec_p   *adm_list   = (H2P_int_vec_p *)   malloc(sizeof(H2P_int_vec_p)   * n_node);
+@@ -844,11 +908,47 @@ void H2P_build_H2_UJ_sample(H2Pack_p h2pack, H2P_dense_mat_p *sample_pt)
+     kernel_eval_fptr krnl_eval   = h2pack->krnl_eval;
+     DAG_task_queue_p upward_tq   = h2pack->upward_tq;
+ 
+-    // Safety factor on the ID tolerance: 1e-4 is suggested by Difeng, 1e-2 used here (2026-10-26)
+-    DTYPE QR_stop_tol = h2pack->QR_stop_tol * 1e-2;
+-    
++    // Nouvelle méthode (voir en tête de fichier) : vérification de chaque base sur le vrai champ
++    // lointain, sans facteur de sécurité. Méthode d'origine : facteur 1e-2 (1e-4 suggéré par Difeng).
++    int use_verif = 1;
++    GET_ENV_INT_VAR(use_verif, "H2P_SAMPLE_VERIF", "sample_verif", 1, 0, 1);
++    use_verif = use_verif && H2P_TREE_IS_BALL(h2pack->tree_type) && (krnl_dim == 1) && (stop_type == QR_REL_NRM);
++    // H2P_SAMPLE_TOL_FACTOR (en pourcent, défaut 20) : chaque base vise tol x facteur, car l'erreur du
++    // produit complet cumule celles des bases des différents niveaux (mesuré : 1,5 à 6 x tol avec 100 %, <= 1,14 x tol avec 20 %, phase 2)
++    int tol_pct = 20;
++    GET_ENV_INT_VAR(tol_pct, "H2P_SAMPLE_TOL_FACTOR", "sample_tol_factor_pct", 20, 1, 100);
++    DTYPE verif_tol = h2pack->QR_stop_tol * (DTYPE) tol_pct / 100.0;
++    DTYPE QR_stop_tol = use_verif ? verif_tol : h2pack->QR_stop_tol * 1e-2;
++    const int   VERIF_NCTRL = 100, VERIF_NADD = 50, VERIF_MAX_ROUND = 8, VERIF_FALLBACK_MAX = 8000;
++    const DTYPE VERIF_SHRINK = 0.3;
++    int n_verif_round = 0, n_verif_fail = 0, n_verif_node = 0, n_fallback = 0;
++    // H2P_SAMPLE_FALLBACK=1 (défaut, phase 3) : base recalculée sur tout le champ lointain si elle échoue encore
++    int use_fallback = 1;
++    GET_ENV_INT_VAR(use_fallback, "H2P_SAMPLE_FALLBACK", "sample_fallback", 1, 0, 1);
++
++    // Listes des partenaires admissibles de chaque nœud (CSR), pour retrouver le vrai champ lointain
++    int  n_adm_pair  = h2pack->is_HSS ? h2pack->HSS_n_r_adm_pair : h2pack->n_r_adm_pair;
++    int  *adm_pairs  = h2pack->is_HSS ? h2pack->HSS_r_adm_pairs  : h2pack->r_adm_pairs;
++    int  *parent     = h2pack->parent;
++    int  *adm_ptr = (int *) calloc(n_node + 1, sizeof(int));
++    int  *adm_idx = (int *) malloc(sizeof(int) * (2 * n_adm_pair + 1));
++    if (use_verif)
++    {
++        for (int i = 0; i < n_adm_pair; i++) { adm_ptr[adm_pairs[2 * i] + 1]++; adm_ptr[adm_pairs[2 * i + 1] + 1]++; }
++        for (int i = 0; i < n_node; i++) adm_ptr[i + 1] += adm_ptr[i];
++        int *pos = (int *) malloc(sizeof(int) * (n_node + 1));
++        memcpy(pos, adm_ptr, sizeof(int) * (n_node + 1));
++        for (int i = 0; i < n_adm_pair; i++)
++        {
++            int c0 = adm_pairs[2 * i], c1 = adm_pairs[2 * i + 1];
++            adm_idx[pos[c0]++] = c1;
++            adm_idx[pos[c1]++] = c0;
++        }
++        free(pos);
++    }
++
+     void *stop_param = NULL;
+-    if (stop_type == QR_RANK) 
++    if (stop_type == QR_RANK)
+         stop_param = &h2pack->QR_stop_rank;
+     if ((stop_type == QR_REL_NRM) || (stop_type == QR_ABS_NRM))
+         stop_param = &QR_stop_tol;
+@@ -966,11 +1066,150 @@ void H2P_build_H2_UJ_sample(H2Pack_p h2pack, H2P_dense_mat_p *sample_pt)
+                 H2P_dense_mat_resize(QR_buff, QR_buff_size, 1);
+             }
+             H2P_int_vec_set_capacity(ID_buff, 4 * A_block->nrow);
++            DTYPE tol_loc = QR_stop_tol;                       // tolérance de coupe propre au thread
++            void *stop_param_loc = ((stop_type == QR_REL_NRM) || (stop_type == QR_ABS_NRM)) ? (void *) &tol_loc : stop_param;
+             H2P_ID_compress(
+-                A_block, stop_type, stop_param, &U[node], sub_idx, 
++                A_block, stop_type, stop_param_loc, &U[node], sub_idx,
+                 1, QR_buff->data, ID_buff->data, krnl_dim
+             );
+-            
++
++            // (4b) Vérification de la base sur des points du vrai champ lointain (nouvelle méthode)
++            if (use_verif)
++            {
++                // Vrai champ lointain : partenaires admissibles du nœud et de ses ancêtres
++                int nF = 0;
++                for (int m = node; m >= 0; m = parent[m])
++                    for (int q = adm_ptr[m]; q < adm_ptr[m + 1]; q++)
++                        nF += pt_cluster[2 * adm_idx[q] + 1] - pt_cluster[2 * adm_idx[q]] + 1;
++                if (nF > 0)
++                {
++                    int *farpts = (int *) malloc(sizeof(int) * nF);
++                    int cnt = 0;
++                    for (int m = node; m >= 0; m = parent[m])
++                        for (int q = adm_ptr[m]; q < adm_ptr[m + 1]; q++)
++                            for (int p = pt_cluster[2 * adm_idx[q]]; p <= pt_cluster[2 * adm_idx[q] + 1]; p++)
++                                farpts[cnt++] = p;
++                    int nctrl = (nF < VERIF_NCTRL) ? nF : VERIF_NCTRL;
++                    int ncand = node_skel_npt;
++                    DTYPE *ctrl = (DTYPE *) malloc(sizeof(DTYPE) * xpt_dim * nctrl);
++                    DTYPE *Kc   = (DTYPE *) malloc(sizeof(DTYPE) * ncand * nctrl);
++                    DTYPE *KJ   = (DTYPE *) malloc(sizeof(DTYPE) * ncand * nctrl);
++                    DTYPE *cerr = (DTYPE *) malloc(sizeof(DTYPE) * nctrl);
++                    int   *cidx = (int *)   malloc(sizeof(int) * nctrl);
++                    unsigned long long rs = 0x9E3779B97F4A7C15ULL * (unsigned long long) (node + 1);
++                    int round = 0;
++                    #pragma omp atomic
++                    n_verif_node++;
++                    while (1)
++                    {
++                        // 100 points de contrôle tirés au hasard dans le champ lointain
++                        for (int j = 0; j < nctrl; j++)
++                        {
++                            rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
++                            int p = farpts[(int) ((rs >> 33) % (unsigned long long) nF)];
++                            for (int k = 0; k < xpt_dim; k++) ctrl[k * nctrl + j] = coord[k * n_point + p];
++                        }
++                        // Kc = K(candidats, contrôle) ; approximation U * Kc(J, :)
++                        krnl_eval(node_skel_coord->data, node_skel_npt, node_skel_npt, ctrl, nctrl, nctrl, krnl_param, Kc, nctrl);
++                        int r = U[node]->ncol;
++                        for (int k = 0; k < r; k++)
++                            memcpy(KJ + k * nctrl, Kc + sub_idx->data[k] * nctrl, sizeof(DTYPE) * nctrl);
++                        DTYPE nrmK = 0.0, nrmR = 0.0;
++                        for (int t = 0; t < ncand * nctrl; t++) nrmK += Kc[t] * Kc[t];
++                        if (r > 0)
++                            CBLAS_GEMM(CblasRowMajor, CblasNoTrans, CblasNoTrans, ncand, nctrl, r,
++                                       -1.0, U[node]->data, U[node]->ld, KJ, nctrl, 1.0, Kc, nctrl);
++                        for (int j = 0; j < nctrl; j++) cerr[j] = 0.0;
++                        for (int i = 0; i < ncand; i++)
++                            for (int j = 0; j < nctrl; j++) cerr[j] += Kc[i * nctrl + j] * Kc[i * nctrl + j];
++                        for (int j = 0; j < nctrl; j++) nrmR += cerr[j];
++                        DTYPE relerr = (nrmK > 0.0) ? sqrt(nrmR / nrmK) : 0.0;
++                        if (relerr <= verif_tol || round == VERIF_MAX_ROUND)
++                        {
++                            if (relerr > verif_tol)
++                            {
++                                #pragma omp atomic
++                                n_verif_fail++;
++                                // Repli (phase 3) : base recalculée sur tout le vrai champ lointain (au plus
++                                // VERIF_FALLBACK_MAX points pris à pas régulier), l'erreur ne dépend plus de
++                                // l'échantillon ; si le rang atteint le nombre de candidats, c'est l'équivalent
++                                // d'un bloc dense pour ce nœud
++                                if (use_fallback)
++                                {
++                                    int nsub = (nF < VERIF_FALLBACK_MAX) ? nF : VERIF_FALLBACK_MAX;
++                                    H2P_dense_mat_resize(sample_pt[node], xpt_dim, nsub);
++                                    for (int j = 0; j < nsub; j++)
++                                    {
++                                        int p = farpts[(int) (((long long) j * nF) / nsub)];
++                                        for (int k = 0; k < xpt_dim; k++)
++                                            sample_pt[node]->data[k * sample_pt[node]->ld + j] = coord[k * n_point + p];
++                                    }
++                                    node_sp_npt = nsub;
++                                    A_blk_ncol  = node_sp_npt * krnl_dim;
++                                    H2P_dense_mat_resize(A_block, A_blk_nrow, A_blk_ncol);
++                                    krnl_eval(
++                                        node_skel_coord->data, node_skel_npt, node_skel_npt,
++                                        sample_pt[node]->data, node_sp_npt, sample_pt[node]->ld,
++                                        krnl_param, A_block->data, A_block->ld
++                                    );
++                                    H2P_dense_mat_resize(QR_buff, A_block->nrow, 1);
++                                    H2P_int_vec_set_capacity(ID_buff, 4 * A_block->nrow);
++                                    H2P_dense_mat_destroy(&U[node]);
++                                    tol_loc = verif_tol;
++                                    H2P_ID_compress(
++                                        A_block, stop_type, stop_param_loc, &U[node], sub_idx,
++                                        1, QR_buff->data, ID_buff->data, krnl_dim
++                                    );
++                                    #pragma omp atomic
++                                    n_fallback++;
++                                }
++                            }
++                            break;
++                        }
++                        // Ajoute les 50 points de contrôle les plus mal représentés aux sample points
++                        for (int j = 0; j < nctrl; j++) cidx[j] = j;
++                        int nadd = (nctrl < VERIF_NADD) ? nctrl : VERIF_NADD;
++                        for (int a = 0; a < nadd; a++)               // sélection partielle des plus grandes erreurs
++                        {
++                            int bi = a;
++                            for (int j = a + 1; j < nctrl; j++) if (cerr[cidx[j]] > cerr[cidx[bi]]) bi = j;
++                            int tmp = cidx[a]; cidx[a] = cidx[bi]; cidx[bi] = tmp;
++                        }
++                        int ns = sample_pt[node]->ncol, ns2 = ns + nadd;
++                        DTYPE *newsp = (DTYPE *) malloc(sizeof(DTYPE) * xpt_dim * ns2);
++                        for (int k = 0; k < xpt_dim; k++)
++                        {
++                            memcpy(newsp + k * ns2, sample_pt[node]->data + k * sample_pt[node]->ld, sizeof(DTYPE) * ns);
++                            for (int a = 0; a < nadd; a++) newsp[k * ns2 + ns + a] = ctrl[k * nctrl + cidx[a]];
++                        }
++                        H2P_dense_mat_resize(sample_pt[node], xpt_dim, ns2);
++                        memcpy(sample_pt[node]->data, newsp, sizeof(DTYPE) * xpt_dim * ns2);
++                        free(newsp);
++                        // Nouvelle base : plus de points, coupe plus stricte
++                        tol_loc *= VERIF_SHRINK;
++                        round++;
++                        node_sp_npt = sample_pt[node]->ncol;
++                        A_blk_ncol  = node_sp_npt * krnl_dim;
++                        H2P_dense_mat_resize(A_block, A_blk_nrow, A_blk_ncol);
++                        krnl_eval(
++                            node_skel_coord->data, node_skel_npt, node_skel_npt,
++                            sample_pt[node]->data, node_sp_npt, node_sp_npt,
++                            krnl_param, A_block->data, A_block->ld
++                        );
++                        H2P_dense_mat_resize(QR_buff, A_block->nrow, 1);
++                        H2P_int_vec_set_capacity(ID_buff, 4 * A_block->nrow);
++                        H2P_dense_mat_destroy(&U[node]);
++                        H2P_ID_compress(
++                            A_block, stop_type, stop_param_loc, &U[node], sub_idx,
++                            1, QR_buff->data, ID_buff->data, krnl_dim
++                        );
++                    }  // End of verification loop
++                    #pragma omp atomic
++                    n_verif_round += round;
++                    free(farpts); free(ctrl); free(Kc); free(KJ); free(cerr); free(cidx);
++                }
++            }
++
+             // (5) Choose the skeleton points of this node
+             for (int k = 0; k < sub_idx->length; k++)
+                 J[node]->data[k] = J[node]->data[sub_idx->data[k]];
+@@ -1002,6 +1241,11 @@ void H2P_build_H2_UJ_sample(H2Pack_p h2pack, H2P_dense_mat_p *sample_pt)
+         avg_t /= (double) n_thread;
+         INFO_PRINTF("Build U: min/avg/max thread wall-time = %.3lf, %.3lf, %.3lf (s)\n", min_t, avg_t, max_t);
+     }
++    if (use_verif && getenv("H2P_SAMPLE_VERBOSE") != NULL)
++        INFO_PRINTF("Sample points verification: %d nodes checked, %d extra rounds, %d nodes above tolerance after %d rounds, %d fallbacks\n",
++                    n_verif_node, n_verif_round, n_verif_fail, VERIF_MAX_ROUND, n_fallback);
++    free(adm_ptr);
++    free(adm_idx);
+ 
+     // 3. Initialize other not touched U J & add statistic info
+     for (int i = 0; i < h2pack->n_UJ; i++)
+diff --git a/H2Pack-master/src/H2Pack_partition.c b/H2Pack-master/src/H2Pack_partition.c
+index dc407db..54f5997 100644
+--- a/H2Pack-master/src/H2Pack_partition.c
++++ b/H2Pack-master/src/H2Pack_partition.c
+@@ -826,9 +826,62 @@ static void H2P_ball_calc_node_balls(H2Pack_p h2pack)
+     }
+ }
+ 
++// ==========================================================================================
++// Admissibilité par voisins (phase 3, 28/11/2026), arbres pca / apd / 2means seulement.
++// Inspirée d'ASKIT / GOFMM (ce n'est pas une réimplémentation) :
++//   H2P_ADM_KNN=k (défaut 0 = désactivé) : graphe exact des k plus proches voisins (force brute) ;
++//   H2P_ADM_KNN_THR=p (pourcent, défaut 30) : la paire (n0, n1) est PROCHE si plus de p % des points de
++//   n0 ont un de leurs k voisins dans n1, ou l'inverse ; sinon elle est admissible. Le test géométrique
++//   par boules n'est alors plus utilisé.
++// ==========================================================================================
++static int  h2p_knn_k   = 0;
++static int  h2p_knn_thr = 30;
++static int *h2p_knn_nb  = NULL;     // n_point x k, indices dans l'ordre permuté des points
++
++// Graphe des k plus proches voisins (hors le point lui-même), coord : xpt_dim x n_point (colonnes = points)
++static void H2P_knn_graph(const DTYPE *coord, const int n_point, const int pt_dim, const int k, int *nb, const int n_thread)
++{
++    #pragma omp parallel num_threads(n_thread)
++    {
++        DTYPE *bd = (DTYPE *) malloc(sizeof(DTYPE) * (k + 1));
++        int   *bi = (int *)   malloc(sizeof(int)   * (k + 1));
++        #pragma omp for schedule(dynamic, 64)
++        for (int i = 0; i < n_point; i++)
++        {
++            int cnt = 0;
++            for (int j = 0; j < n_point; j++)
++            {
++                if (j == i) continue;
++                DTYPE d2 = 0.0;
++                for (int t = 0; t < pt_dim; t++) { DTYPE v = coord[t * n_point + i] - coord[t * n_point + j]; d2 += v * v; }
++                if (cnt == k && d2 >= bd[k - 1]) continue;
++                int p = (cnt < k) ? cnt++ : k - 1;           // insertion dans la liste triée des k meilleurs
++                while (p > 0 && bd[p - 1] > d2) { bd[p] = bd[p - 1]; bi[p] = bi[p - 1]; p--; }
++                bd[p] = d2; bi[p] = j;
++            }
++            for (int t = 0; t < k; t++) nb[(size_t) i * k + t] = (t < cnt) ? bi[t] : i;
++        }
++        free(bd); free(bi);
++    }
++}
++
++// Fraction des points de [s0, e0] ayant au moins un voisin dans [s1, e1]
++static DTYPE H2P_knn_frac(const int s0, const int e0, const int s1, const int e1)
++{
++    int hit = 0;
++    for (int i = s0; i <= e0; i++)
++    {
++        const int *nb = h2p_knn_nb + (size_t) i * h2p_knn_k;
++        for (int t = 0; t < h2p_knn_k; t++)
++            if (nb[t] >= s1 && nb[t] <= e1) { hit++; break; }
++    }
++    return (DTYPE) hit / (DTYPE) (e0 - s0 + 1);
++}
++
+ // Is the pair of nodes (n0, n1) admissible?
+ //   box tree           : original H2Pack criterion on the node boxes, coefficient alpha
+ //   PCA / APD / 2-means tree : |c_n0 - c_n1| >= h2pack->adm_alpha * (r_n0 + r_n1)
++//   PCA / APD / 2-means tree + H2P_ADM_KNN : test par voisins (voir ci-dessus)
+ static int H2P_check_node_admissible(H2Pack_p h2pack, const int n0, const int n1, const DTYPE alpha)
+ {
+     const int pt_dim = h2pack->pt_dim;
+@@ -837,6 +890,14 @@ static int H2P_check_node_admissible(H2Pack_p h2pack, const int n0, const int n1
+         const DTYPE *enbox = h2pack->enbox;
+         return H2P_check_box_admissible(enbox + n0 * pt_dim * 2, enbox + n1 * pt_dim * 2, pt_dim, alpha);
+     }
++    if (h2p_knn_nb != NULL)
++    {
++        const int *pc = h2pack->pt_cluster;
++        DTYPE thr = (DTYPE) h2p_knn_thr / 100.0;
++        if (H2P_knn_frac(pc[2 * n0], pc[2 * n0 + 1], pc[2 * n1], pc[2 * n1 + 1]) > thr) return 0;
++        if (H2P_knn_frac(pc[2 * n1], pc[2 * n1 + 1], pc[2 * n0], pc[2 * n0 + 1]) > thr) return 0;
++        return 1;
++    }
+     const DTYPE *c0 = h2pack->node_center + n0 * pt_dim;
+     const DTYPE *c1 = h2pack->node_center + n1 * pt_dim;
+     DTYPE d2 = 0.0;
+@@ -1260,8 +1321,21 @@ void H2P_partition_points(
+     // If h2pack->min_adm_level != 0, part_vars->min_adm_level is useless
+     h2pack->min_adm_level = 0;
+     part_vars->min_adm_level = h2pack->max_level;
++    GET_ENV_INT_VAR(h2p_knn_k,   "H2P_ADM_KNN",     "adm_knn_k",   0, 0, 1024);
++    GET_ENV_INT_VAR(h2p_knn_thr, "H2P_ADM_KNN_THR", "adm_knn_thr", 30, 0, 100);
++    if (is_ball && h2p_knn_k > 0)
++    {
++        h2p_knn_nb = (int *) malloc(sizeof(int) * (size_t) n_point * h2p_knn_k);
++        ASSERT_PRINTF(h2p_knn_nb != NULL, "Failed to allocate the %d-NN graph of %d points\n", h2p_knn_k, n_point);
++        double kt = get_wtime_sec();
++        H2P_knn_graph(h2pack->coord, n_point, pt_dim, h2p_knn_k, h2p_knn_nb, h2pack->n_thread);
++        if (getenv("H2P_SAMPLE_VERBOSE") != NULL)
++            INFO_PRINTF("kNN admissibility: k = %d, threshold = %d %%, graph built in %.2f s\n",
++                        h2p_knn_k, h2p_knn_thr, get_wtime_sec() - kt);
++    }
+     H2P_calc_reduced_adm_pairs(h2pack, ALPHA_H2, h2pack->root_idx, h2pack->root_idx, part_vars);
+     h2pack->min_adm_level = part_vars->min_adm_level;
++    if (h2p_knn_nb != NULL) { free(h2p_knn_nb); h2p_knn_nb = NULL; }
+     
+     // 5. Copy reduced (in)admissible pairs from H2P_int_vec to h2pack arrays
+     h2pack->n_r_inadm_pair = part_vars->r_inadm_pairs->length / 2;
+diff --git a/H2Pack-master/src/utils.c b/H2Pack-master/src/utils.c
+index d2cd676..4346854 100644
+--- a/H2Pack-master/src/utils.c
++++ b/H2Pack-master/src/utils.c
+@@ -11,6 +11,21 @@
+ 
+ #include "utils.h"
+ 
++#ifdef _WIN32
++static unsigned long long h2p_rand48_state = 0x1234ABCD330EULL;
++void srand48(long seed)
++{
++    h2p_rand48_state = (((unsigned long long) (unsigned int) seed) << 16) | 0x330EULL;
++}
++static unsigned long long h2p_rand48_next(void)
++{
++    h2p_rand48_state = (0x5DEECE66DULL * h2p_rand48_state + 0xBULL) & ((1ULL << 48) - 1);
++    return h2p_rand48_state;
++}
++double drand48(void) { return (double) h2p_rand48_next() / (double) (1ULL << 48); }
++long   lrand48(void) { return (long) (h2p_rand48_next() >> 17); }
++#endif
++
+ // Get wall-clock time in seconds
+ double get_wtime_sec()
+ {
+@@ -51,14 +66,22 @@ void calc_block_spos_len(
+ void *malloc_aligned(size_t size, size_t alignment)
+ {
+     void *ptr = NULL;
++#ifdef _WIN32
++    ptr = _aligned_malloc(size, alignment);      // Windows : pas de posix_memalign
++#else
+     posix_memalign(&ptr, alignment, size);
++#endif
+     return ptr;
+ }
+ 
+ // Free a piece of aligned memory allocated by malloc_aligned()
+ void free_aligned(void *mem)
+ {
++#ifdef _WIN32
++    _aligned_free(mem);
++#else
+     free(mem);
++#endif
+ }
+ 
+ // Calculate the 2-norm of a vector
+diff --git a/H2Pack-master/src/utils.h b/H2Pack-master/src/utils.h
+index e7949c2..9f5e998 100644
+--- a/H2Pack-master/src/utils.h
++++ b/H2Pack-master/src/utils.h
+@@ -18,6 +18,14 @@ extern "C" {
+ #define INT_MSIZE sizeof(int)
+ #define DBL_MSIZE sizeof(double)
+ 
++#ifdef _WIN32
++// Windows (MinGW) n'a pas drand48 / srand48 : même générateur congruentiel 48 bits que POSIX
++// (x <- (0x5DEECE66D x + 0xB) mod 2^48), défini une seule fois dans utils.c
++void   srand48(long seed);
++double drand48(void);
++long   lrand48(void);
++#endif
++
+ #define MIN(a, b)  ((a) < (b) ? (a) : (b))
+ #define MAX(a, b)  ((a) > (b) ? (a) : (b))
+ 
