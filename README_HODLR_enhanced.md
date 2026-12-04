@@ -152,7 +152,8 @@ la cible).
   - prédiction ;
   - blocs de rang 0, N qui n'est pas une puissance de 2, et détection de la perte de définie-positivité.
 - Tout passe sous Windows (MSYS2 g++ 16, Python 3.13).
-- Sous Linux (GitHub Codespace, CMake + g++) : les 37 vérifications C++ passent. `scripts/self_check.sh`
+- Sous Linux (GitHub Codespace, CMake + g++) : les 37 vérifications C++ et toutes les vérifications Python
+  passent. `scripts/self_check.sh`
   vérifie d'abord que numpy, pybind11 et les en-têtes Python sont présents pour `python3`, et indique quoi
   installer sinon : c'est le premier test à lancer sous WSL.
 
