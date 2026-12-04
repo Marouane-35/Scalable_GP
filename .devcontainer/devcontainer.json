@@ -1,0 +1,5 @@
+{
+  "name": "HODLR_enhanced_V01",
+  "image": "mcr.microsoft.com/devcontainers/universal:2",
+  "postCreateCommand": "pip install --user numpy pybind11"
+}

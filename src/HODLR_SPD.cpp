@@ -1,4 +1,10 @@
 #include "HODLR.hpp"
+#include <atomic>
+#include <stdexcept>
+
+// [HODLR_enhanced] set when a Cholesky factorization fails (checked after the parallel loops, since an
+// exception cannot leave an OpenMP region)
+static std::atomic<int> spd_failure_level{-2};
 
 // Factorizing out the leaf level matrices:
 // This is the first step of the process of factoring out:
@@ -12,6 +18,8 @@ void HODLR::factorizeLeafSPD(int k)
     int t_start, r;
     
     tree[n_levels][k]->K_factor_LLT.compute(tree[n_levels][k]->K);
+    if(tree[n_levels][k]->K_factor_LLT.info() != Eigen::Success)
+        spd_failure_level = n_levels;
     for(int l = n_levels - 1; l >= 0; l--) 
     {
         child   = parent % 2;
@@ -86,6 +94,8 @@ void HODLR::factorizeNonLeafSPD(int j, int k)
     tree[j][k]->K_factor_LLT.compute(  Mat::Identity(r0, r1) 
                                      - tree[j][k]->K.transpose() * tree[j][k]->K
                                     );
+    if(r0 > 0 && tree[j][k]->K_factor_LLT.info() != Eigen::Success)
+        spd_failure_level = j;
 
     int parent = k;
     int child  = k;
@@ -109,6 +119,7 @@ void HODLR::factorizeNonLeafSPD(int j, int k)
 
 void HODLR::factorizeSPD()
 {
+    spd_failure_level = -2;
     // Initializing for the non-leaf levels:
     for(int j = 0; j < n_levels; j++) 
     {
@@ -148,6 +159,15 @@ void HODLR::factorizeSPD()
         {
             this->factorizeNonLeafSPD(j, k);
         }
+    }
+
+    // [HODLR_enhanced] the original code went on with NaNs when a Cholesky factorization failed.
+    if(spd_failure_level != -2)
+    {
+        throw std::runtime_error(
+            "HODLR factorize: the compressed matrix is not positive definite (Cholesky failed at level "
+            + std::to_string(int(spd_failure_level)) + "). The compression error is larger than the "
+            "smallest eigenvalue of K: decrease the tolerance or increase the noise / nugget s.");
     }
 }
 

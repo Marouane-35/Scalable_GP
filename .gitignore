@@ -97,3 +97,8 @@ README_nontex.md
 ###################################
 submit*
 *.out
+build/
+build_win/
+python/*.so
+python/*.pyd
+__pycache__/

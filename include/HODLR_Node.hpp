@@ -31,6 +31,8 @@ private:
     Mat U_factor[2], V_factor[2];
     Eigen::PartialPivLU<Mat> K_factor_LU;
     int rank[2];
+    // [HODLR_enhanced] estimated relative Frobenius error of the two off-diagonal blocks (-1 if unknown)
+    double err_est[2] = {-1, -1};
     // Variables needed for symmetric factorization
     // Unitary matrices:
     Mat Q[2];

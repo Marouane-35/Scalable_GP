@@ -685,15 +685,28 @@ void LowRank::RRQR(Mat& L,  Mat& R, double tolerance_or_rank,
 
 void LowRank::getFactorization(Mat& L,  Mat& R, double tolerance_or_rank,
                                int n_row_start, int n_col_start, 
-                               int n_rows, int n_cols
+                               int n_rows, int n_cols,
+                               double* err_est
                               )
 {
     if(n_rows == -1)
         n_rows = this->N;
     if(n_cols == -1)
         n_cols = this->N;
+    if(err_est)
+        *err_est = -1;
 
-    if(this->type.compare("rookPivoting") == 0)
+    // [HODLR_enhanced] new methods: "rrqr" (sampled, default of the GP interface), "rrqr_exact", and
+    // "aca" as an alias of the original rook pivoting.
+    if(this->type == "rrqr" || this->type == "rrqr_exact")
+    {
+        double e = rrqrID(L, R, tolerance_or_rank, n_row_start, n_col_start, n_rows, n_cols,
+                          this->type == "rrqr");
+        if(err_est)
+            *err_est = e;
+    }
+
+    else if(this->type.compare("rookPivoting") == 0 || this->type == "aca")
     {
         int computed_rank;
         rookPiv(L, R, tolerance_or_rank,

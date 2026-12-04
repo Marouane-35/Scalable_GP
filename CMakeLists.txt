@@ -1,109 +1,95 @@
-project (HODLRlib)
-cmake_minimum_required (VERSION 3.0)
-set (CMAKE_CXX_STANDARD 11)
-# Provide the input file that you want to solve for:
-# This can also be passed as a command line argument:
-if(NOT INPUT_FILE)
-    set (INPUT_FILE "")
+# HODLR_enhanced_V01 : HODLRlib (SAFRAN-LAB/HODLR, MPL-2.0) + RRQR with error control, orderings,
+# Gaussian-process interface (loss, gradients, prediction) and Python module.
+#
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build -j
+#   ./build/test_enhanced            (C++ self-check)
+#
+# Options: -DBUILD_PYTHON=OFF (no Python module), -DBUILD_ORIGINAL_EXAMPLES=ON (examples of HODLRlib),
+#          -DEIGEN_PATH=/path/to/eigen (default: third_party/eigen, shipped with the project)
+cmake_minimum_required(VERSION 3.12)
+project(HODLR_enhanced CXX)
+
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
 endif()
-# Here set the name for the output executable:
-# This can also be passed as a command line argument:
-if(NOT OUTPUT_EXECUTABLE)
-    set (OUTPUT_EXECUTABLE "")
-endif()
-# Set this to: "float", "double", "complex32" and "complex64"
-set (DTYPE "double")
-# Change this accordingly to point to the Eigen root folder
-# By default, it will pick up the environment variable EIGEN_PATH
-set(EIGEN_PATH "$ENV{EIGEN_PATH}")
 
-################ FINDING MKL ####################
+option(BUILD_PYTHON "Build the Python module hodlr_enhanced" ON)
+option(BUILD_ORIGINAL_EXAMPLES "Build the examples and test of the original HODLRlib" OFF)
 
-# Checking for MKL:
-# Currently disabling MKL. Sometimes a linker error pops up
-# TODO: Look into this
-#if (DEFINED ENV{MKLROOT})
-#    add_compile_definitions(MKL_ENABLED)
-#    set (MKLROOT "$ENV{MKLROOT}")
-#    set (LDFLAGS "${LDFLAGS} -DMKL_ENABLED -Wl,--start-group ${MKLROOT}/lib/intel64/libmkl_intel_lp64.a ${MKLROOT}/lib/intel64/libmkl_intel_thread.a ${MKLROOT}/lib/intel64/libmkl_core.a -Wl,--end-group")
-#    set (MKL_FLAGS "-DMKL_LP64 -DMKL_ENABLED -I${MKLROOT}/include")
-#endif ()
-
-################ FINDING EIGEN ####################
 if(NOT EIGEN_PATH)
-    message ( FATAL_ERROR "Please point the environment variable EIGEN_PATH to the root directory of your Eigen3 installation.")
+    if(DEFINED ENV{EIGEN_PATH})
+        set(EIGEN_PATH "$ENV{EIGEN_PATH}")
+    else()
+        set(EIGEN_PATH "${PROJECT_SOURCE_DIR}/third_party/eigen")
+    endif()
+endif()
+if(NOT EXISTS "${EIGEN_PATH}/Eigen/Dense")
+    message(FATAL_ERROR "Eigen not found in ${EIGEN_PATH} (set -DEIGEN_PATH=...)")
 endif()
 
-################ SETTING DATATYPE TO USE:FLOAT, DOUBLE AND COMPLEX ####################
-if(DTYPE STREQUAL "float")
-    set(DTYPE_FLAG "-DUSE_FLOAT")
-elseif(DTYPE STREQUAL "double")
-    set(DTYPE_FLAG "-DUSE_DOUBLE")
-elseif(DTYPE STREQUAL "complex32")
-    set(DTYPE_FLAG "-DUSE_COMPLEX32")
-elseif(DTYPE STREQUAL "complex64")
-    set(DTYPE_FLAG "-DUSE_COMPLEX64")
-else()
-    message(FATAL_ERROR "Invalid Choice for Datatype. Exiting...")
-endif()
+find_package(OpenMP)
 
-################ COMPILERS: APPROPRIATELY USE INTEL OR GNU ####################
-
-# Toggle this to 1 when Intel Compilers are available:
-if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Intel")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${DTYPE_FLAG} ${MKL_FLAGS} --std=c++11 -O3 -ipo -qopenmp -xHost -funroll-loops -ffast-math -ffinite-math-only -g -liomp5 -lpthread -ldl")
-else()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${DTYPE_FLAG} ${MKL_FLAGS} --std=c++11 -O3 -funroll-loops -ffast-math -ffinite-math-only -g -fopenmp -lpthread -ldl")
-endif ()
-
-# Flags for testing coverage information
-# Need by coveralls:
-set(CMAKE_CXX_FLAGS_COVERAGE "${CMAKE_CXX_FLAGS} --coverage")
-set(CMAKE_EXE_LINKER_FLAGS_COVERAGE "${CMAKE_EXE_LINKER_FLAGS} --coverage")
-set(CMAKE_SHARED_LINKER_FLAGS_COVERAGE "${CMAKE_SHARED_LINKER_FLAGS} --coverage")
-
-################ ADDING OF THE NECESSARY HEADER FOLDERS ####################
-# Adding folders which contain necessary header files:
-include_directories("${EIGEN_PATH}" 
-                    "include"
-                   )
-
-################ MENTIONING C++ FILES TO LINK WITH HEADERS + FILE TO BUILD ####################
+# No -ffast-math (the original flags): it breaks NaN / Inf checks and the error control.
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
 set(HODLRlib_SRCS
     ${PROJECT_SOURCE_DIR}/src/HODLR_Matrix.cpp
     ${PROJECT_SOURCE_DIR}/src/LowRank.cpp
+    ${PROJECT_SOURCE_DIR}/src/LowRank_RRQR.cpp
     ${PROJECT_SOURCE_DIR}/src/HODLR_Node.cpp
     ${PROJECT_SOURCE_DIR}/src/HODLR.cpp
     ${PROJECT_SOURCE_DIR}/src/HODLR_NonSPD.cpp
     ${PROJECT_SOURCE_DIR}/src/HODLR_SPD.cpp
     ${PROJECT_SOURCE_DIR}/src/KDTree.cpp
+    ${PROJECT_SOURCE_DIR}/src/Ordering.cpp
+    ${PROJECT_SOURCE_DIR}/src/GP_HODLR.cpp
    )
 
-if(NOT("${CMAKE_BUILD_TYPE}" STREQUAL "COVERAGE"))
+add_library(hodlr_enhanced_core STATIC ${HODLRlib_SRCS})
+target_include_directories(hodlr_enhanced_core PUBLIC "${PROJECT_SOURCE_DIR}/include" "${EIGEN_PATH}")
+target_compile_definitions(hodlr_enhanced_core PUBLIC USE_DOUBLE)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(hodlr_enhanced_core PUBLIC OpenMP::OpenMP_CXX)
+endif()
+
+add_executable(test_enhanced tests/test_enhanced.cpp)
+target_link_libraries(test_enhanced PRIVATE hodlr_enhanced_core)
+
+if(BUILD_PYTHON)
+    find_package(Python COMPONENTS Interpreter Development.Module)
+    if(Python_FOUND)
+        # pybind11 from pip (python -m pybind11 --cmakedir) or from the system (apt install pybind11-dev)
+        execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
+                        OUTPUT_VARIABLE PYBIND11_CMAKEDIR OUTPUT_STRIP_TRAILING_WHITESPACE
+                        RESULT_VARIABLE PYBIND11_RES ERROR_QUIET)
+        if(PYBIND11_RES EQUAL 0)
+            set(pybind11_DIR "${PYBIND11_CMAKEDIR}")
+        endif()
+        find_package(pybind11 CONFIG QUIET)
+        if(pybind11_FOUND)
+            pybind11_add_module(hodlr_enhanced python/wrapper/pyhodlr_enhanced.cpp)
+            target_link_libraries(hodlr_enhanced PRIVATE hodlr_enhanced_core)
+            # the module is written next to the Python files
+            set_target_properties(hodlr_enhanced PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/python")
+        else()
+            message(WARNING "pybind11 not found (pip install pybind11): Python module not built")
+        endif()
+    else()
+        message(WARNING "Python development files not found: Python module not built")
+    endif()
+endif()
+
+if(BUILD_ORIGINAL_EXAMPLES)
+    include_directories("${EIGEN_PATH}" "include")
+    add_compile_definitions(USE_DOUBLE)
     add_subdirectory(examples)
     add_subdirectory(test)
 endif()
 
-if(INPUT_FILE)
-  add_executable(${OUTPUT_EXECUTABLE}
-                 ${INPUT_FILE}
-                 ${HODLRlib_SRCS}
-                )
-endif()
-
-################ SUMMARY OF BUILD INFORMATION ################
-
-message("")
-message("#################")
-message("# Build options #")
-message("#################")
-message("")
-message("Input File       : " ${INPUT_FILE})
-message("Data Type        : " ${DTYPE})
-message("CXX Compiler     : " ${CMAKE_CXX_COMPILER})
-message("CXX_FLAGS        : " ${CMAKE_CXX_FLAGS})
-message("Eigen dir        : " ${EIGEN_PATH})
-# message("MKL dir          : " ${MKLROOT})
-message("Build dir        : " ${CMAKE_BINARY_DIR})
-message("")
+message(STATUS "Eigen     : ${EIGEN_PATH}")
+message(STATUS "OpenMP    : ${OpenMP_CXX_FOUND}")
+message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")

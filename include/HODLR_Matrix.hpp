@@ -13,6 +13,7 @@
 // Used to dump data:
 #include <fstream>
 #include <complex>
+#include <atomic>
 
 #ifdef USE_FLOAT
     using dtype=float;
@@ -51,6 +52,10 @@ public:
     // Size of the matrix:
     int N;
 
+    // [HODLR_enhanced] number of matrix entries evaluated through getRow / getCol / getMatrix /
+    // getEntries (cost measure used to compare ACA and RRQR). Thread-safe.
+    std::atomic<long long> n_evals{0};
+
     // Modulo operator:
     // This is separately defined to make sure 
     // that positive values are always returned
@@ -79,9 +84,11 @@ public:
     Vec getDiag1(int j, int k, int n_rows, int n_cols);
     Vec getDiag2(int j, int k, int n_rows, int n_cols);
     Mat getMatrix(int j, int k, int n_rows, int n_cols);
+    // [HODLR_enhanced] entries A(rows[a], cols[b]) for arbitrary index lists (global indices)
+    Mat getEntries(const std::vector<int>& rows, const std::vector<int>& cols);
 
     // Destructor:
-    ~HODLR_Matrix() {};
+    virtual ~HODLR_Matrix() {};
 };
 
 #endif /*__HODLR_Matrix__*/

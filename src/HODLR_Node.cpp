@@ -34,18 +34,19 @@ void HODLR_Node::assembleNonLeafNode(LowRank* F, bool is_sym)
 {
     if(is_sym == true)
     {
-        F->getFactorization(U[0], V[1], tolerance, c_start[0], c_start[1], c_size[0], c_size[1]);
+        F->getFactorization(U[0], V[1], tolerance, c_start[0], c_start[1], c_size[0], c_size[1], &err_est[0]);
         V[0]    = U[0];
         U[1]    = V[1];
         rank[0] = U[0].cols();
         rank[1] = rank[0];
+        err_est[1] = err_est[0];
     }
 
     else
     {
-        F->getFactorization(U[0], V[1], tolerance, c_start[0], c_start[1], c_size[0], c_size[1]);
+        F->getFactorization(U[0], V[1], tolerance, c_start[0], c_start[1], c_size[0], c_size[1], &err_est[0]);
         rank[0] = U[0].cols();
-        F->getFactorization(U[1], V[0], tolerance, c_start[1], c_start[0], c_size[1], c_size[0]);
+        F->getFactorization(U[1], V[0], tolerance, c_start[1], c_start[0], c_size[1], c_size[0], &err_est[1]);
         rank[1] = U[1].cols();
     }
 }

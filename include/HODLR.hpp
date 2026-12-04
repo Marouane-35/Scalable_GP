@@ -10,7 +10,7 @@ class HODLR
 private:
     int n_levels;
     double tolerance;
-    LowRank* F;
+    LowRank* F = nullptr;
     std::vector<int> nodes_in_level;
     bool is_sym, is_pd;
     
@@ -50,8 +50,29 @@ public:
     
     // Size of the matrix considered:
     int N;
+    double last_assemble_seconds = 0;
+    long long last_assemble_evals = 0;
 
     HODLR(int N, int M, double tolerance);
+
+    // [HODLR_enhanced] number of levels used for N points and leaves of about M points
+    // (largest L with floor(N / 2^L) >= M; same value as the original log(N/M)/log(2), without rounding issues)
+    static int numberOfLevels(int N, int M);
+    int getNumberOfLevels() const { return n_levels; }
+    // base seed of the random sampling of "rrqr" (set before assemble)
+    unsigned seed = 0;
+    // [HODLR_enhanced] statistics of the assembled matrix
+    struct Stats
+    {
+        int n_levels;
+        std::vector<int> max_rank, sum_rank, n_blocks;  // per non-leaf level
+        std::vector<double> max_err_est;                 // per non-leaf level, -1 if unknown
+        long long n_stored;                              // number of stored scalars (U, V, leaf blocks)
+        long long n_evals;                               // matrix entries evaluated during assemble
+        double assemble_seconds;
+        long long rrqr_resamples, rrqr_verify_fails;     // "rrqr": sample enlarged (rank) / verification failed
+    };
+    Stats getStats() const;
     
     ~HODLR();
 
