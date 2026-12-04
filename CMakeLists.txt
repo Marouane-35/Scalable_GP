@@ -76,10 +76,13 @@ if(BUILD_PYTHON)
             # the module is written next to the Python files
             set_target_properties(hodlr_enhanced PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/python")
         else()
-            message(WARNING "pybind11 not found (pip install pybind11): Python module not built")
+            message(WARNING "pybind11 not found for ${Python_EXECUTABLE}: Python module NOT built. "
+                            "Fix: ${Python_EXECUTABLE} -m pip install pybind11, then rm -rf build and reconfigure "
+                            "(or -DBUILD_PYTHON=OFF to build only the C++ library).")
         endif()
     else()
-        message(WARNING "Python development files not found: Python module not built")
+        message(WARNING "Python interpreter or headers not found: Python module NOT built. "
+                        "Fix: sudo apt install python3-dev (or -DBUILD_PYTHON=OFF).")
     endif()
 endif()
 
