@@ -60,30 +60,33 @@ add_executable(test_enhanced tests/test_enhanced.cpp)
 target_link_libraries(test_enhanced PRIVATE hodlr_enhanced_core)
 
 if(BUILD_PYTHON)
-    find_package(Python COMPONENTS Interpreter Development.Module)
-    if(Python_FOUND)
-        # pybind11 from pip (python -m pybind11 --cmakedir) or from the system (apt install pybind11-dev)
-        execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
-                        OUTPUT_VARIABLE PYBIND11_CMAKEDIR OUTPUT_STRIP_TRAILING_WHITESPACE
-                        RESULT_VARIABLE PYBIND11_RES ERROR_QUIET)
-        if(PYBIND11_RES EQUAL 0)
-            set(pybind11_DIR "${PYBIND11_CMAKEDIR}")
-        endif()
-        find_package(pybind11 CONFIG QUIET)
-        if(pybind11_FOUND)
-            pybind11_add_module(hodlr_enhanced python/wrapper/pyhodlr_enhanced.cpp)
-            target_link_libraries(hodlr_enhanced PRIVATE hodlr_enhanced_core)
-            # the module is written next to the Python files
-            set_target_properties(hodlr_enhanced PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/python")
-        else()
-            message(WARNING "pybind11 not found for ${Python_EXECUTABLE}: Python module NOT built. "
-                            "Fix: ${Python_EXECUTABLE} -m pip install pybind11, then rm -rf build and reconfigure "
-                            "(or -DBUILD_PYTHON=OFF to build only the C++ library).")
-        endif()
-    else()
-        message(WARNING "Python interpreter or headers not found: Python module NOT built. "
-                        "Fix: sudo apt install python3-dev (or -DBUILD_PYTHON=OFF).")
+    # Interpreter: -DPython_EXECUTABLE=... if given, else python3 on the PATH. pybind11 then finds the
+    # headers and the extension suffix from this interpreter itself.
+    if(NOT Python_EXECUTABLE)
+        find_program(Python_EXECUTABLE NAMES python3 python)
     endif()
+    set(PYTHON_EXECUTABLE "${Python_EXECUTABLE}" CACHE FILEPATH "Python used for the module" FORCE)
+    message(STATUS "Python module: interpreter ${Python_EXECUTABLE}")
+    # pybind11 from pip (python -m pybind11 --cmakedir) or from the system (apt install pybind11-dev)
+    execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
+                    OUTPUT_VARIABLE PYBIND11_CMAKEDIR OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE PYBIND11_RES ERROR_VARIABLE PYBIND11_ERR)
+    if(PYBIND11_RES EQUAL 0)
+        set(pybind11_DIR "${PYBIND11_CMAKEDIR}")
+        message(STATUS "Python module: pybind11 config in ${PYBIND11_CMAKEDIR}")
+    else()
+        message(STATUS "Python module: '${Python_EXECUTABLE} -m pybind11 --cmakedir' failed: ${PYBIND11_ERR}")
+    endif()
+    find_package(pybind11 CONFIG)
+    if(NOT pybind11_FOUND)
+        message(FATAL_ERROR "pybind11 not found for ${Python_EXECUTABLE}, so the Python module cannot be built.\n"
+                            "Fix: ${Python_EXECUTABLE} -m pip install pybind11, then rm -rf build and reconfigure.\n"
+                            "Or -DBUILD_PYTHON=OFF to build only the C++ library.")
+    endif()
+    pybind11_add_module(hodlr_enhanced python/wrapper/pyhodlr_enhanced.cpp)
+    target_link_libraries(hodlr_enhanced PRIVATE hodlr_enhanced_core)
+    # the module is written next to the Python files
+    set_target_properties(hodlr_enhanced PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/python")
 endif()
 
 if(BUILD_ORIGINAL_EXAMPLES)
