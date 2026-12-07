@@ -1,0 +1,5 @@
+build/
+build_win/obj/
+bench/baseline_hodlrlib/src_9bf03b7/
+docs/rapport/*.aux
+docs/rapport/*.log

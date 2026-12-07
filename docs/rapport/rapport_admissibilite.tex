@@ -1,0 +1,772 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[french]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs,tabularx,array,longtable}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,patterns}
+\usepackage[french,ruled,vlined,linesnumbered]{algorithm2e}
+\usepackage[most]{tcolorbox}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[section]{placeins}
+\captionsetup{font=small,labelfont=bf}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\slb}{/\allowbreak}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\newtcolorbox{remarque}[1][]{colback=red!3,colframe=red!55!black,fonttitle=\bfseries,title=#1,sharp corners,boxrule=0.6pt}
+\newtcolorbox{propriete}[1][]{colback=green!3,colframe=green!40!black,fonttitle=\bfseries,title=#1,sharp corners,boxrule=0.6pt}
+\newtcolorbox{resume}[1][]{colback=blue!3,colframe=blue!50!black,fonttitle=\bfseries,title=#1,sharp corners,boxrule=0.6pt}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\Kt}{\tilde K}
+\newcommand{\HH}{H\textsuperscript{2}}
+\newcommand{\Hm}{$\mathcal H$}
+\SetKwProg{Fn}{Fonction}{}{}
+\SetAlgoLined
+
+\title{\textbf{HODLR en grande dimension}\\[3pt]
+\large RRQR, admissibilité faible ou forte, retours de l'équipe,\\ choix du noyau et pistes pour la suite}
+\author{Pôle Projet \emph{Scalable GP's} --- partie HODLR}
+\date{7 décembre 2026}
+
+\begin{document}
+\maketitle
+\sloppy
+
+\begin{abstract}
+Ce rapport complète le rapport \emph{HODLR\_enhanced\_V01} (5 décembre 2026). Il fait le point sur les
+mesures déjà faites avec la nouvelle bibliothèque (section~\ref{sec:bilan}), explique pourquoi HODLR cesse de
+compresser en grande dimension, même avec une compression RRQR dont l'erreur est contrôlée
+(section~\ref{sec:limite}), situe HODLR parmi les formats hiérarchiques (section~\ref{sec:taxo}) et montre
+pourquoi « HODLR avec admissibilité forte » accélère la construction et le produit, mais pas la
+factorisation dont un GP a besoin (section~\ref{sec:forte}). Deux nouvelles expériences mesurent ces effets
+quand la dimension augmente, sur des points uniformes et sur des données réelles (CASP, $d=9$)
+(section~\ref{sec:mesures}). La section~\ref{sec:retours} analyse les retours de l'équipe, la
+section~\ref{sec:noyau} répond à la question du choix du noyau, et la section~\ref{sec:pistes} liste ce qu'on
+peut encore ajouter, avec l'effort et le gain attendus.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Ce qui a déjà été mesuré avec la nouvelle bibliothèque}\label{sec:bilan}
+%======================================================================
+
+Oui, la bibliothèque a déjà été mesurée : quatre scripts dans \code{bench/} et les autotests, dont les
+résultats sont dans \code{NOTE\_MODIFICATIONS.md} (section~3) et dans le premier rapport (section~5). Le
+tableau~\ref{tab:bilan} fait le point. Ces mesures ont été faites sous Windows sur 8 threads, avec le noyau
+gaussien et $s=10^{-2}$.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{L{3.6cm}Yl}
+\toprule
+Mesure & Résultat principal & Statut\\
+\midrule
+Autotests contre le dense (37 en C++, 26 en Python) & erreur $\le$ tol pour \code{rrqr} et \code{rrqr\_exact}
+(tol $10^{-4}$ à $10^{-10}$) ; solve et log det exacts pour $\Kt$ ; gradient à $10^{-9}$ (traces exactes) &
+fait (Windows et Linux)\\
+Construction, $N=20\,000$, $d=3$, tol $10^{-6}$ & \code{rrqr} : 46 s, 475 Mo, erreur $7{,}4\cdot10^{-7}$ ;
+\code{aca} : 17,5 s, 596 Mo, erreur jusqu'à $1{,}3\cdot10^{-6}$ ($>$ tol) & fait\\
+kin40k, $d=8$, $N=10\,000$, tol $10^{-4}$ & \code{rrqr} : 79 s ; \code{aca} : 241 s et perte de la
+définie-positivité & fait\\
+kin40k, $d=8$, $N=20\,000$, tol $10^{-6}$ & \code{rrqr} : 984 s, 2,3 + 2,6 Go (dense : 3 Go), rangs jusqu'à
+6735 pour des blocs de 10\,000 & fait\\
+Précision du GP selon tol ($N=3000$, $d=4$) & avec $s=10^{-2}$ : gradient faux à tol $10^{-4}$, juste à
+$10^{-6}$ & fait\\
+Entraînement complet (\code{train\_gp.py}, 4800 points, $d=4$) & 3 à 7 s par pas d'Adam ; RMSE 0,051 pour un
+bruit de 0,05 & fait\\
+\midrule
+Rang et mémoire selon la dimension & section~\ref{sec:mesures} de ce rapport & \textbf{nouveau}\\
+Admissibilité faible contre forte & section~\ref{sec:mesures} de ce rapport & \textbf{nouveau}\\
+\midrule
+Comparaison directe avec H2Pack\slb HiGP sur les mêmes données & une seule valeur reprise du benchmark \HH\ de
+l'équipe (17\,\% du dense sur kin40k, contre 50\,\% pour HODLR) & \textbf{à faire}\\
+Passage à l'échelle en $N$ (courbe temps\slb mémoire) & & \textbf{à faire}\\
+Temps sous Linux & seuls les autotests ont tourné sous Linux & \textbf{à faire}\\
+\bottomrule
+\end{tabularx}
+\caption{Mesures faites et à faire.}
+\label{tab:bilan}
+\end{table}
+
+%======================================================================
+\section{Rappel : RRQR et ce qu'il apporte}\label{sec:rrqr}
+%======================================================================
+
+La nouvelle bibliothèque compresse chaque bloc hors diagonale $A$ par une décomposition interpolative
+issue d'une QR à pivots, et s'arrête quand le reste vérifie
+\[
+\norm{A-\tilde A}_F \le \text{tol}\cdot\norm{A}_F ,\qquad\text{donc}\qquad
+\norm{K-\Kt}_F\le\text{tol}\cdot\norm{K}_F .
+\]
+La variante \code{rrqr} échantillonne les colonnes puis vérifie l'erreur sur des lignes tirées au hasard
+(idée de Mohamed Chabani) ; \code{rrqr\_exact} traite le bloc entier. L'ACA de HODLRlib reste disponible
+(\code{aca}) mais s'arrête sur une estimation, sans garantie.
+
+\begin{resume}[Ce que les mesures disent de RRQR]
+\begin{itemize}
+\item \textbf{L'erreur est tenue} dans tous les cas testés ; l'ACA la dépasse sur certains tirages.
+\item \textbf{En faible dimension} ($d=3$), l'ACA construit 2 à 3 fois plus vite, mais avec plus de mémoire
+  et sans garantie.
+\item \textbf{En dimension 8}, \code{rrqr} est 3 fois plus rapide que l'ACA, qui casse en plus la
+  définie-positivité.
+\item \textbf{Pour un GP}, l'erreur sur le gradient est bien plus grande que tol : avec $s\approx10^{-2}$, il
+  faut tol $=10^{-6}$.
+\end{itemize}
+\end{resume}
+
+La limite qui reste en grande dimension ne vient pas de RRQR, mais de la structure HODLR elle-même : c'est
+l'objet de la section suivante.
+
+%======================================================================
+\section{Pourquoi HODLR cesse de compresser en grande dimension}\label{sec:limite}
+%======================================================================
+
+\subsection{Le rang est une propriété du bloc, pas de la méthode}
+
+Pour un bloc $A$ et une tolérance donnés, le plus petit rang $k$ tel que $\norm{A-A_k}_F\le\text{tol}\,
+\norm{A}_F$ est donné par la SVD tronquée (théorème d'Eckart--Young) :
+\[
+k_{\min}(A,\text{tol}) = \min\Bigl\{k : \textstyle\sum_{i>k}\sigma_i^2 \le \text{tol}^2\sum_i\sigma_i^2\Bigr\}.
+\]
+\textbf{Aucune méthode de compression ne peut faire mieux} : ACA, RRQR et SVD paient toutes au moins
+$k_{\min}$. RRQR atteint un rang proche de $k_{\min}$ ; l'ACA peut s'arrêter avant, mais alors elle ne tient
+pas la tolérance. Quand on mesure des rangs de 6735 pour des blocs de $10\,000$ sur kin40k, c'est donc le bloc
+lui-même qui est presque plein, pas la méthode qui est mauvaise.
+
+\subsection{Pourquoi ce rang grandit avec $d$}
+
+Deux arguments, qui disent la même chose.
+
+\paragraph{Argument géométrique.} Le bloc hors diagonale du premier niveau, $K_{12}$, relie les deux moitiés
+du nuage. Ces moitiés se touchent le long d'une frontière. Les paires de points proches de part et d'autre de
+cette frontière portent des valeurs du noyau grandes et très variables : c'est elles qui font le rang. En
+dimension 1 ou 2, peu de points sont près de la frontière. En dimension 8, presque tous le sont : la plus
+grande partie du volume d'un nuage en grande dimension est près de ses bords (concentration de la mesure).
+
+\paragraph{Argument analytique.} Le noyau gaussien se développe en série sur un domaine borné. Pour une
+précision donnée, il faut $p$ termes par direction, donc de l'ordre de
+\[
+\binom{p+d}{d}\ \text{termes en dimension } d,
+\]
+nombre qui croît très vite avec $d$ (par exemple $p=15$ donne 136 termes en $d=2$ et 490\,314 en $d=8$). Le
+rang du bloc est borné par ce nombre et par sa taille : en grande dimension, c'est la taille qui gagne et le
+bloc est presque plein. C'est un ordre de grandeur, pas une borne fine, mais il explique la tendance.
+
+\begin{remarque}[Ce que cela veut dire pour la suite]
+Le problème n'est pas la précision de HODLR (l'erreur est contrôlée) mais son \textbf{coût} : quand les rangs
+approchent la moitié de la taille des blocs, HODLR coûte autant ou plus que le dense. Changer de méthode de
+compression ne peut pas l'éviter. Seul un changement de \emph{format} (ou des données de dimension
+intrinsèque plus faible) le peut.
+\end{remarque}
+
+%======================================================================
+\section{Les formats hiérarchiques : où se trouve HODLR}\label{sec:taxo}
+%======================================================================
+
+Deux choix définissent un format hiérarchique :
+\begin{itemize}
+\item \textbf{l'admissibilité} : \emph{faible} si tous les blocs hors diagonale sont compressés ;
+  \emph{forte} si seuls les blocs entre groupes \emph{éloignés} le sont, les autres étant découpés plus finement
+  puis stockés en dense ;
+\item \textbf{les bases} : \emph{indépendantes} si chaque bloc a ses propres $U$, $V$ ; \emph{imbriquées} si
+  chaque groupe $\tau$ a une base $V_\tau$, construite à partir des bases de ses fils par des matrices de
+  transfert.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+ & Bases indépendantes & Bases imbriquées\\
+\midrule
+Admissibilité forte & matrice \Hm & \HH\ (H2Pack, HiGP)\\
+Admissibilité faible & HODLR (HODLRlib) & HSS\\
+\bottomrule
+\end{tabular}
+\caption{Les quatre formats. « HODLR + admissibilité forte » est donc une matrice \Hm.}
+\label{tab:taxo}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{lL{3.0cm}L{3.0cm}Y}
+\toprule
+Format & Mémoire, produit & Factorisation directe & Remarque\\
+\midrule
+HODLR & $O(Nr\log N)$ & exacte pour $\Kt$, $O(Nr^2\log^2N)$ & la plus simple ; $\log\det$ immédiat\\
+HSS & $O(Nr)$ & ULV, $O(Nr^2)$ & mêmes rangs que HODLR (admissibilité faible)\\
+\Hm & $O(Nr\log N)$ & \Hm-LU\slb\Hm-Cholesky, \emph{approchée} & recompression à chaque étape\\
+\HH & $O(Nr)$ & difficile (travaux récents : \HH-ULV) & en pratique : solveur itératif\\
+\bottomrule
+\end{tabularx}
+\caption{Coûts, pour un rang $r$ fixé. Ces complexités supposent que $r$ ne dépend pas de $N$ : c'est
+précisément ce qui cesse d'être vrai en grande dimension pour l'admissibilité faible.}
+\label{tab:couts}
+\end{table}
+
+%======================================================================
+\section{HODLR avec admissibilité forte : ce qui accélère et ce qui n'accélère pas}\label{sec:forte}
+%======================================================================
+
+L'idée naturelle est la suivante : garder HODLR, mais stocker en dense les blocs entre groupes voisins au
+lieu de les compresser, et ne compresser que les paires éloignées. On montre ici que cela accélère la
+construction et le produit, mais \textbf{pas la factorisation}, qui est ce dont un GP a besoin
+($K^{-1}y$ et $\log\det K$).
+
+\subsection{La partition admissible}
+
+\begin{algorithm}[H]
+\caption{\textsc{Partition}$(\tau,\sigma)$ --- découpage d'un bloc avec admissibilité forte}
+\Entree{deux nœuds $\tau$, $\sigma$ de l'arbre de clusters, paramètre $\eta>0$}
+\Sortie{listes \textit{loin} (blocs de rang faible) et \textit{près} (blocs denses)}
+\uIf{$\max(\mathrm{diam}\,\tau,\mathrm{diam}\,\sigma)\le\eta\cdot\mathrm{dist}(\tau,\sigma)$}{
+  ajouter $(\tau,\sigma)$ à \textit{loin} (compressé : $U_{\tau\sigma}V_{\tau\sigma}^\top$)\;}
+\uElseIf{$\tau$ ou $\sigma$ est une feuille}{
+  ajouter $(\tau,\sigma)$ à \textit{près} (stocké en dense)\;}
+\Else{
+  \lForEach{fils $\tau'$ de $\tau$, fils $\sigma'$ de $\sigma$}{\textsc{Partition}$(\tau',\sigma')$}}
+\end{algorithm}
+
+Un petit $\eta$ rend la condition plus stricte (moins de blocs compressés, plus de dense) ; un grand $\eta$ la
+relâche. Quand $\eta\to\infty$, tous les blocs deviennent admissibles et on retrouve l'admissibilité faible,
+donc HODLR.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.55]
+  \begin{scope}
+    \fill[blue!25] (4,0) rectangle (8,4);
+    \draw[thick] (4,0) rectangle (8,4);
+    \node at (6,2) {$U V^\top$};
+    \node[below,align=center] at (6,-0.2) {\small HODLR :\\ \small un seul bloc de rang $r_{12}$};
+  \end{scope}
+  \begin{scope}[xshift=9cm]
+    \fill[blue!25] (4,0) rectangle (8,4);
+    \foreach \x/\y in {4/3,5/3,4/2,5/2,4.5/2.5}{ }
+    \fill[red!40] (4,3) rectangle (5,4);
+    \fill[red!40] (4,2) rectangle (5,3);
+    \fill[red!40] (5,3) rectangle (6,4);
+    \fill[red!40] (4.5,1.5) rectangle (5,2);
+    \fill[red!40] (6,3.5) rectangle (6.5,4);
+    \draw[thick] (4,0) rectangle (8,4);
+    \draw (6,0)--(6,4) (4,2)--(8,2);
+    \draw (5,2)--(5,4) (4,3)--(6,3);
+    \node at (7,1) {\small $UV^\top$};
+    \node at (5,1) {\small $UV^\top$};
+    \node at (7,3) {\small $UV^\top$};
+    \node[below,align=center] at (6,-0.2) {\small \Hm : blocs loin (bleu)\\ \small + blocs près, denses (rouge)};
+  \end{scope}
+\end{tikzpicture}
+\caption{Le bloc $K_{12}$ (les deux moitiés du nuage) dans les deux formats. Les blocs denses sont près de la
+frontière entre les deux moitiés, donc près du coin du bloc.}
+\label{fig:partition}
+\end{figure}
+
+\subsection{Ce qui accélère : la construction et le produit}
+
+Un bloc dont le rang approche la moitié de sa taille coûte plus cher compressé ($U$ et $V$) qu'en dense, et
+la compression elle-même est chère. Le stocker en dense supprime ce coût. Le produit $\Kt x$ marche avec
+n'importe quel découpage :
+
+\begin{algorithm}[H]
+\caption{Produit $y=\Kt x$ pour une matrice \Hm}
+$y\leftarrow 0$\;
+\lForEach{$(\tau,\sigma)\in$ \textit{près}}{$y_\tau \mathrel{+}= K_{\tau\sigma}\,x_\sigma$ \hfill (dense)}
+\lForEach{$(\tau,\sigma)\in$ \textit{loin}}{$y_\tau \mathrel{+}= U_{\tau\sigma}\bigl(V_{\tau\sigma}^\top x_\sigma\bigr)$
+\hfill (rang faible)}
+\end{algorithm}
+
+Pour la construction et le produit, l'idée est donc juste, et facile à coder.
+
+\subsection{Ce qui n'accélère pas : la factorisation}
+
+La factorisation de HODLR (Woodbury, ou $K=WW^\top$) repose sur une seule hypothèse : à chaque niveau,
+\[
+K = \begin{pmatrix}A_{11} & K_{12}\\ K_{21} & A_{22}\end{pmatrix}
+  = \underbrace{\begin{pmatrix}A_{11} & 0\\ 0 & A_{22}\end{pmatrix}}_{\text{bloc-diagonale}}
+  + \underbrace{\begin{pmatrix}0 & K_{12}\\ K_{21} & 0\end{pmatrix}}_{\text{rang } 2\,r_{12}},
+\]
+et le coût de la correction est de l'ordre de $r_{12}^2$ à $r_{12}^3$, où $r_{12}$ est \textbf{le rang du
+bloc $K_{12}$ entier}, quelle que soit la façon dont il est stocké.
+
+\begin{propriete}[Le rang ne disparaît pas quand on stocke en dense]
+Avec l'admissibilité forte, $K_{12}=K_{12}^{\text{loin}}+K_{12}^{\text{près}}$, où $K_{12}^{\text{près}}$ ne
+contient que les blocs denses. Alors
+\[
+\operatorname{rang}(K_{12}) \le \operatorname{rang}(K_{12}^{\text{loin}}) + \operatorname{rang}(K_{12}^{\text{près}}),
+\]
+et un bloc dense $m\times m$ a un rang qui peut aller jusqu'à $m$. Stocker la partie proche en dense ne réduit
+pas l'information que contient $K_{12}$ : elle est rangée autrement. La factorisation de type HODLR paie
+toujours le rang total.
+\end{propriete}
+
+\paragraph{Le même problème vu par l'élimination de Gauss.} Si on factorise directement avec la partie
+proche en dense, il faut le complément de Schur
+\[
+S = A_{22} - K_{21}A_{11}^{-1}K_{12}.
+\]
+Même si $K_{12}$ est « presque » de rang faible avec quelques blocs denses, le produit
+$K_{21}A_{11}^{-1}K_{12}$ \textbf{remplit} $S$ : il devient dense partout. Pour rester rapide, il faut le
+recompresser à chaque étape, de façon approchée.
+
+\begin{algorithm}[H]
+\caption{Esquisse de la \Hm-Cholesky (ce qu'il faudrait coder à la place de la factorisation HODLR)}
+\Entree{matrice \Hm\ symétrique définie positive, tolérance $\varepsilon$}
+\Fn{\textsc{HChol}$(A)$}{
+  \eIf{$A$ est une feuille}{\Return Cholesky dense de $A$\;}{
+    $L_{11}\leftarrow$ \textsc{HChol}$(A_{11})$\;
+    $L_{21}\leftarrow A_{21}L_{11}^{-\top}$ \tcc*{recompressé à $\varepsilon$}
+    $S\leftarrow A_{22}-L_{21}L_{21}^\top$ \tcc*{remplissage, recompressé à $\varepsilon$}
+    $L_{22}\leftarrow$ \textsc{HChol}$(S)$\;
+    \Return $\begin{pmatrix}L_{11}&0\\L_{21}&L_{22}\end{pmatrix}$\;}
+}
+\end{algorithm}
+
+Chaque ligne marquée demande une arithmétique \Hm\ (somme et produit de matrices \Hm\ avec recompression).
+C'est un autre algorithme, bien plus long à écrire et à valider, et approché : ce n'est pas « quelques
+opérations à modifier » dans HODLRlib.
+
+\subsection{Récapitulatif}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{lL{3.2cm}Y}
+\toprule
+Opération & Avec les blocs proches en dense & Pourquoi\\
+\midrule
+Construction & \textbf{plus rapide} & on ne compresse pas des blocs presque pleins\\
+Mémoire & un peu plus faible & $m^2$ en dense au lieu de $U,V$ de rang $\approx m/2$\\
+Produit $\Kt x$ & \textbf{plus rapide} & marche avec n'importe quel découpage\\
+$K^{-1}y$ et $\log\det K$ (direct) & \textbf{pas de gain} & coût fixé par le rang total de $K_{12}$, ou par le
+remplissage du complément de Schur\\
+\bottomrule
+\end{tabularx}
+\caption{HODLR avec admissibilité forte.}
+\end{table}
+
+\begin{resume}[Conséquence]
+Avec l'admissibilité forte, on n'a de rapide que le produit. Il faut alors résoudre par une méthode
+\emph{itérative} (gradient conjugué) et estimer $\log\det K$ de façon \emph{stochastique} (quadrature de
+Lanczos stochastique). C'est exactement ce que font H2Pack et HiGP, et le format \HH\ le fait mieux (pas de
+facteur $\log N$). « HODLR modifié avec admissibilité forte » revient donc à un H2Pack sans bases
+imbriquées : on perd ce qui fait l'intérêt de HODLR (la factorisation directe et exacte) sans gagner sur
+\HH\ pour le produit. La seule alternative directe est une \Hm-Cholesky, qu'on peut trouver toute faite
+(\code{hmat-oss}) plutôt que de l'écrire.
+\end{resume}
+
+%======================================================================
+\section{Mesures nouvelles : rang, mémoire et admissibilité selon la dimension}\label{sec:mesures}
+%======================================================================
+
+\subsection{Protocole}
+
+Deux scripts, ajoutés dans \code{bench/}, dans les mêmes conditions : noyau gaussien, tolérance $10^{-6}$.
+\begin{itemize}
+\item \textbf{Les points.} Points uniformes dans $[0,1]^d$ (le cas le plus dur : la dimension intrinsèque est
+  $d$), et données réelles CASP ($d=9$, colonnes centrées-réduites, sous-échantillon tiré au hasard).
+\item \textbf{La longueur $l$.} Elle est choisie pour que la moyenne de $r^2/(2l^2)$ vaille 2 quelle que
+  soit la dimension, comme sur kin40k avec $l=2$ : $l=\sqrt{d/24}$ en uniforme, $l=\sqrt{d/2}$ sur données
+  centrées-réduites. Sinon, en grande dimension, le noyau deviendrait presque diagonal et la comparaison
+  n'aurait pas de sens.
+\item \code{bench/rank\_vs\_dim.py} construit la matrice HODLR avec la bibliothèque (\code{rrqr}, feuilles de
+  256, ordre \code{2means}, $s=10^{-2}$, 16 threads) et relève les rangs, la mémoire, le temps et l'erreur.
+\item \code{bench/admissibility\_vs\_dim.py} (numpy seul) prend le bloc hors diagonale du premier niveau,
+  $K_{12}$, et le stocke de deux façons : HODLR (un seul bloc $UV^\top$) et \Hm\ (algorithme
+  \textsc{Partition}, boîtes englobantes, feuilles de 64 points, $\eta=1$ puis $\eta=2$). Les deux formats ont
+  la même garantie $\norm{K_{12}-\tilde K_{12}}_F\le 10^{-6}\norm{K_{12}}_F$, et tous les rangs viennent de la
+  SVD tronquée (le minimum possible). On relève aussi le rang de la partie proche $K_{12}^{\text{près}}$,
+  celui qu'une factorisation directe aurait à payer.
+\end{itemize}
+
+\subsection{HODLR quand la dimension augmente}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Données & $N$ & $l$ & Construction & Mémoire (\% dense) & Rang max.\ niveau 1 & Erreur\\
+\midrule
+uniforme $d=1$ & 8000 & 0,20 & 0,1 s & 6,5 & 7 / 4000 & $5{,}4\cdot10^{-8}$\\
+uniforme $d=2$ & 8000 & 0,29 & 0,2 s & 7,4 & 37 / 4000 & $7{,}8\cdot10^{-7}$\\
+uniforme $d=3$ & 8000 & 0,35 & 1,0 s & 11,1 & 162 / 4000 & $7{,}4\cdot10^{-7}$\\
+uniforme $d=4$ & 8000 & 0,41 & 5,0 s & 20,6 & 516 / 4000 & $7{,}0\cdot10^{-7}$\\
+uniforme $d=5$ & 8000 & 0,46 & 18,3 s & 38,3 & 1110 / 4000 & $8{,}7\cdot10^{-7}$\\
+uniforme $d=6$ & 8000 & 0,50 & 33,4 s & 62,8 & 2086 / 4000 & $9{,}1\cdot10^{-7}$\\
+uniforme $d=8$ & 8000 & 0,58 & 65,0 s & 93,3 & 3595 / 4000 & $9{,}0\cdot10^{-7}$\\
+\midrule
+CASP $d=9$ & 8000 & 2,12 & 6,6 s & 24,0 & 553 / 4000 & $8{,}4\cdot10^{-7}$\\
+CASP $d=9$ & 16\,000 & 2,12 & 23,9 s & 14,5 & 646 / 8000 & $8{,}9\cdot10^{-7}$\\
+\bottomrule
+\end{tabular}
+\caption{HODLR (\code{rrqr}, tol $10^{-6}$) selon la dimension. Construction de $K$ seule (sans $\partial K/\partial l$),
+16 threads ; erreur estimée sur 1000 lignes.}
+\label{tab:hodlr-d}
+\end{table}
+
+\begin{remarque}[Lecture]
+\begin{itemize}
+\item \textbf{Le rang du premier niveau est multiplié par 300} entre $d=1$ et $d=6$ (7 puis 2086 pour des blocs
+  de 4000). À partir de $d=6$, il dépasse la moitié de la taille du bloc : le stocker en dense coûterait moins
+  cher (section~\ref{sec:p-dense}).
+\item \textbf{La mémoire} passe de 6,5\,\% à 93\,\% du dense, et \textbf{le temps de construction} de
+  0,1~s à 65~s ($d=8$).
+\item \textbf{L'erreur reste sous la tolérance} dans tous les cas : HODLR ne perd pas en précision, il perd
+  en coût.
+\item \textbf{Sur les données réelles CASP} ($d=9$), HODLR compresse bien : 24\,\% du dense à $N=8000$,
+  14,5\,\% à $N=16\,000$, en 24~s. À $N=8000$, c'est entre les points uniformes de dimension 4 et 5 (20,6
+  et 38,3\,\%). Ces données ont une dimension intrinsèque bien plus faible que 9 : sur les variables
+  centrées-réduites, la première composante principale porte 71\,\% de la variance et les quatre premières
+  97\,\%. Quand $N$ double, le rang du premier niveau ne passe que de 553 à 646, donc la part du dense
+  diminue.
+\item \textbf{La dimension nominale ne suffit pas à prédire le coût.} kin40k ($d=8$) donnait des rangs de
+  6735 pour des blocs de 10\,000 ; CASP ($d=9$) donne 646 pour des blocs de 8000. Avant de choisir un format,
+  il faut mesurer le rang sur les données elles-mêmes, par exemple avec \code{bench/rank\_vs\_dim.py}.
+\end{itemize}
+\end{remarque}
+
+\subsection{Admissibilité faible contre forte sur le bloc $K_{12}$}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{l rrrr rrrr}
+\toprule
+ & & & \multicolumn{3}{c}{$\eta=1$} & \multicolumn{3}{c}{$\eta=2$}\\
+\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+Données & rang $K_{12}$ & HODLR & près & rang près & \Hm & près & rang près & \Hm\\
+\midrule
+uniforme $d=1$ & 6 & 0,6 & 0,1 & 2 & 1,5 & 0,1 & 2 & 1,3\\
+uniforme $d=2$ & 34 & 3,4 & 8,5 & 97 & 20,6 & 2,6 & 47 & 12,4\\
+uniforme $d=3$ & 126 & 12,6 & 54,6 & 485 & 77,9 & 10,9 & 294 & 55,7\\
+uniforme $d=4$ & 367 & 36,7 & 100 & 367 & 100 & 76,7 & 1005 & 98,9\\
+uniforme $d=5$ & 804 & 80,4 & 100 & 804 & 100 & 99,4 & 913 & 100\\
+uniforme $d=6$ & 1328 & 100 & 100 & 1328 & 100 & 100 & 1328 & 100\\
+uniforme $d=8$ & 1886 & 100 & 100 & 1886 & 100 & 100 & 1886 & 100\\
+\midrule
+CASP $d=9$ ($N=8000$) & 404 & 20,2 & 99,7 & 438 & 99,8 & 82,6 & 1241 & 93,8\\
+\bottomrule
+\end{tabular}
+\caption{Le bloc $K_{12}$ (taille $N/2\times N/2$ ; $N=4000$ en uniforme, 8000 sur CASP) stocké en HODLR ou en
+\Hm. « HODLR » et « \Hm » : mémoire en \% du bloc dense ; « près » : part du bloc stockée en dense (\%) ;
+« rang près » : rang de la partie proche, au même seuil que le bloc entier. Rangs par SVD tronquée (le
+minimum) et ordre par coupe à la médiane : ils sont plus petits que ceux de \code{rrqr} au
+tableau~\ref{tab:hodlr-d} (404 contre 553 sur CASP).}
+\label{tab:adm}
+\end{table}
+
+\begin{remarque}[Lecture]
+\begin{itemize}
+\item \textbf{Le champ proche envahit tout} : avec $\eta=1$, la part de $K_{12}$ stockée en dense passe de
+  0,1\,\% ($d=1$) à 55\,\% ($d=3$), puis 100\,\% dès $d=4$ ; aucune paire de groupes n'est plus admissible.
+  Avec $\eta=2$ (condition plus lâche), le seuil ne recule que d'une à deux dimensions. Sur CASP, 99,7\,\% de
+  $K_{12}$ est proche avec $\eta=1$.
+\item \textbf{À précision égale, la matrice \Hm\ ne prend jamais moins de mémoire que HODLR sur ce bloc, et
+  en prend plus tant que HODLR compresse encore} ($d\le5$ et CASP ; en $d=6$ et $8$, les deux sont au dense) :
+  stocker la partie proche en dense coûte plus cher que de la compresser avec le reste. Sur CASP : 20\,\% du
+  dense pour HODLR, 94 à 100\,\% pour \Hm.
+\item \textbf{Dès que le champ proche n'est pas négligeable ($d\ge2$), son rang est au moins celui du bloc
+  entier} (colonne « rang près ») : par exemple 485 contre 126 en $d=3$, 1241 contre 404 sur CASP avec $\eta=2$. Une factorisation qui traiterait le
+  champ proche à part paierait donc \emph{plus}, pas moins. Cela illustre la propriété de la
+  section~\ref{sec:forte} : la partie proche, prise seule, n'est pas de rang plus faible.
+\end{itemize}
+\end{remarque}
+
+\begin{remarque}[Limites de cette expérience]
+\begin{itemize}
+\item Elle porte sur un seul bloc ($K_{12}$, le plus gros) et sur la mémoire, pas sur une matrice \Hm\ complète
+  ni sur des temps.
+\item L'admissibilité utilisée est la condition géométrique classique sur les boîtes englobantes, avec des
+  coupes à la médiane sur une coordonnée par niveau. Avec $N=4000$ à $8000$ points, l'arbre sous $K_{12}$
+  n'a que 5 à 6 niveaux, moins que $d$ : les boîtes restent larges dans les coordonnées jamais coupées, ce qui
+  défavorise l'admissibilité forte en grande dimension. Un $N$ plus grand ou une autre condition
+  d'admissibilité changerait les chiffres.
+\item \textbf{La longueur $l$ compte.} Tous ces chiffres sont pour un noyau large ($r^2/(2l^2)$ vaut 2 en
+  moyenne). L'entraînement peut mener à un $l$ plus court, qui augmente les rangs et réduit l'écart. Avec
+  $l$ divisé par 2 (tableau~\ref{tab:lhalf}), HODLR garde l'avantage, mais de moins.
+\item Le benchmark \HH\ de l'équipe (admissibilité par plus proches voisins) atteignait 17\,\% du dense sur
+  kin40k, contre 50\,\% pour HODLR : avec une autre condition d'admissibilité et des bases imbriquées,
+  l'admissibilité forte \emph{peut} gagner en mémoire sur des données réelles. Ce rapport ne le contredit pas ;
+  il montre que le gain ne vient pas « gratuitement » du stockage dense du champ proche, et qu'il ne
+  s'étend pas à la factorisation directe.
+\end{itemize}
+\end{remarque}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{l rr rr rr}
+\toprule
+ & \multicolumn{2}{c}{rang $K_{12}$} & \multicolumn{2}{c}{HODLR (\% dense)} & \multicolumn{2}{c}{\Hm, $\eta=2$ (\% dense)}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Données & $l$ & $l/2$ & $l$ & $l/2$ & $l$ & $l/2$\\
+\midrule
+uniforme $d=2$ & 34 & 66 & 3,4 & 6,6 & 12,4 & --\\
+uniforme $d=3$ & 126 & 389 & 12,6 & 38,9 & 55,7 & --\\
+uniforme $d=4$ & 367 & 1234 & 36,7 & 100 & 98,9 & --\\
+CASP $d=9$ & 404 & 1160 & 20,2 & 58,0 & 93,8 & 87,4\\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\begin{tabular}{l rr rr}
+\toprule
+ & \multicolumn{2}{c}{$\eta=1$, \Hm\ (\% dense)} & \multicolumn{2}{c}{HODLR \code{rrqr}, $N=8000$}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Données & $l$ & $l/2$ & $l$ & $l/2$\\
+\midrule
+uniforme $d=2$ & 20,6 & 19,4 & & \\
+uniforme $d=3$ & 77,9 & 65,8 & & \\
+CASP $d=9$ & 99,8 & 99,7 & 24,0\,\% en 6,6 s & 44,3\,\% en 21,9 s\\
+\bottomrule
+\end{tabular}
+\caption{Effet d'un noyau deux fois plus court (variable d'environnement \code{LSCALE=0.5}). Les rangs de HODLR
+augmentent nettement ; \Hm\ se rapproche de HODLR mais reste au-dessus. « -- » : non mesuré.}
+\label{tab:lhalf}
+\end{table}
+
+
+%======================================================================
+\section{Analyse des retours de l'équipe}\label{sec:retours}
+%======================================================================
+
+Les retours reçus contiennent cinq affirmations. Le tableau~\ref{tab:retours} donne pour chacune ce qui est
+juste et ce qui doit être nuancé.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{L{4.1cm}L{2.0cm}Y}
+\toprule
+Affirmation & Verdict & Commentaire\\
+\midrule
+\HH\ compresse aux feuilles puis remonte l'arbre en recompressant (bases imbriquées) ; HODLR ne le fait pas
+& \textbf{juste} & c'est la différence bases imbriquées \slb\ indépendantes du tableau~\ref{tab:taxo}\\
+Il nous faut l'admissibilité forte sans bases imbriquées, donc des matrices \Hm & \textbf{juste} sur la
+classification & c'est bien la case \Hm\ ; mais la factorisation directe devient une \Hm-Cholesky approchée
+(section~\ref{sec:forte}), et le champ proche devient grand en dimension 8 (section~\ref{sec:mesures})\\
+HODLR approxime trop & \textbf{à corriger} & avec \code{rrqr}, l'erreur est contrôlée et vérifiée ; HODLR perd
+en \emph{coût} (rangs proches de la moitié des blocs), pas en précision. Seule l'ACA d'origine, sans
+contrôle de l'erreur, approximait trop\\
+Les bases imbriquées compressent trop, donc \HH\ est lent & \textbf{hypothèse} & les bases imbriquées
+rendent normalement la construction \emph{moins} chère ($O(N)$ au lieu de $O(N\log N)$) quand les rangs sont
+petits. Si \HH\ est lent en grande dimension, il faut mesurer où va le temps (rangs, points proxy) avant
+d'en accuser l'imbrication\\
+Avec un paramètre d'admissibilité plus lâche (de 1 vers 0,1), \HH\ va plus vite sans perte de précision,
+donc HODLR (le cas extrême) n'est pas une mauvaise idée & \textbf{en partie} & la précision ne bouge pas parce
+qu'elle est fixée par tol, pas par le paramètre ; le gain observé vers une admissibilité plus lâche ne
+s'extrapole pas jusqu'à l'admissibilité faible : à l'extrême, les rangs explosent (kin40k, et
+section~\ref{sec:mesures})\\
+Il faut des benchmarks & \textbf{juste} & c'est la priorité (section~\ref{sec:pistes})\\
+\bottomrule
+\end{tabularx}
+\caption{Les retours, point par point.}
+\label{tab:retours}
+\end{table}
+
+\begin{remarque}[Le sens du paramètre d'admissibilité]
+Dans le H2Pack de l'équipe (arbres \code{2means}, \code{pca}), deux groupes de centres $c_i$, $c_j$ et de rayons
+$r_i$, $r_j$ sont admissibles si
+\[
+\norm{c_i-c_j}\ \ge\ \alpha\,(r_i+r_j)\qquad(\code{H2P\_ADM\_ALPHA\_DEF} = 1).
+\]
+Un \emph{petit} $\alpha$ est donc \emph{plus lâche} : avec $\alpha=1$, les deux boules ne se recouvrent pas ;
+avec $\alpha=0{,}1$, elles peuvent se recouvrir largement. Passer de 1 à 0,1 va bien vers l'admissibilité
+faible, comme le disent les retours. Dans ce rapport, la condition $\max(\mathrm{diam})\le\eta\,\mathrm{dist}$
+va en sens inverse (un grand $\eta$ est plus lâche) et porte sur l'écart entre boîtes ; $\eta=2$ reste bien
+plus strict que $\alpha=0{,}1$.
+\end{remarque}
+
+%======================================================================
+\section{Choisir le noyau sans être expert}\label{sec:noyau}
+%======================================================================
+
+La question est légitime : le noyau gaussien suppose une fonction extrêmement lisse (infiniment dérivable),
+ce qui est souvent trop fort pour des données réelles. Un noyau mal choisi donne de mauvaises prédictions
+même avec des hyperparamètres bien entraînés. Il existe des méthodes standard qui ne demandent pas d'expertise.
+
+\subsection{Comparer par la vraisemblance marginale}
+
+La perte que calcule déjà la bibliothèque,
+\[
+\mathcal L = \tfrac12\left(y^\top K^{-1}y + \log\det K + N\log 2\pi\right),
+\]
+est l'opposé du logarithme de la vraisemblance marginale $p(y\mid\text{noyau},l,f,s)$. Elle récompense
+l'ajustement aux données ($y^\top K^{-1}y$) et pénalise la complexité ($\log\det K$) : c'est un critère de
+sélection de modèle intégré (rasoir d'Occam bayésien). Après entraînement de chaque noyau, \textbf{le noyau de
+plus petite perte est celui que les données soutiennent le mieux}.
+
+\begin{algorithm}[H]
+\caption{Choix du noyau avec la bibliothèque}
+\Entree{données $(X,y)$, noyaux candidats $\mathcal K=\{$\code{gaussian}, \code{matern52}, \code{matern32}$\}$}
+séparer $(X,y)$ en apprentissage (80\,\%) et test (20\,\%)\;
+\ForEach{$k\in\mathcal K$}{
+  entraîner $(l,f,s)$ avec Adam sur l'apprentissage (\code{train\_gp.py}, noyau $k$)\;
+  $\mathcal L_k\leftarrow$ \code{gp.loss(y)} à l'optimum \tcc*{critère principal}
+  $\text{RMSE}_k\leftarrow$ erreur de \code{gp.predict} sur le test \tcc*{contrôle}
+}
+\Return le noyau de plus petite $\mathcal L_k$ (et vérifier que son RMSE de test est cohérent)\;
+\end{algorithm}
+
+\subsection{Autres outils}
+
+\begin{itemize}
+\item \textbf{Validation croisée} : comparer le RMSE (ou la log-vraisemblance prédictive) sur des données
+  mises de côté. Plus coûteux, mais ne dépend pas des hypothèses du modèle.
+\item \textbf{Règle par défaut} : Matérn 5/2, ou 3/2 pour des données rugueuses, plutôt que le gaussien.
+  C'est la recommandation classique (Stein 1999 ; Rasmussen et Williams 2006, ch.~4) ; Matérn contient le
+  gaussien comme cas limite.
+\item \textbf{ARD} (\emph{automatic relevance determination}) : une longueur $l_j$ par coordonnée. Les
+  coordonnées inutiles prennent un grand $l_j$ et sortent du modèle. Ce n'est pas disponible dans la
+  bibliothèque (une seule longueur $l$) ; c'est une piste (section~\ref{sec:pistes}). Bonus : en réduisant la
+  dimension utile, l'ARD réduit aussi les rangs de HODLR.
+\item \textbf{Recherche automatique} : composer des noyaux (sommes et produits) et garder la meilleure
+  vraisemblance pénalisée (Duvenaud et al.\ 2013). Hors de portée du projet, mais c'est la réponse « sans
+  expert » la plus aboutie.
+\end{itemize}
+
+%======================================================================
+\section{Ce qu'on peut encore ajouter}\label{sec:pistes}
+%======================================================================
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{L{4.4cm}lll Y}
+\toprule
+Piste & Effort & Gain & Statut & Détail\\
+\midrule
+Benchmark croisé HODLR \slb\ H2Pack \slb\ dense, mêmes données, $d$ de 2 à 9 & moyen & élevé & à faire &
+section~\ref{sec:p-bench}\\
+Comparaison des noyaux par la vraisemblance & faible & élevé & à faire & section~\ref{sec:noyau} ; répond à la
+question de l'équipe\\
+Stocker en dense les blocs presque pleins & faible & moyen & à faire & section~\ref{sec:p-dense}\\
+HODLR comme préconditionneur du gradient conjugué sur \HH & moyen & élevé ? & \textbf{non testé} &
+section~\ref{sec:p-precond}\\
+ARD (une longueur par coordonnée) & moyen & moyen & à faire & noyau et gradient à étendre\\
+Réduction de dimension (ACP) ou sous-échantillon & faible & élevé en $d$ grand & à faire & ramène dans la zone
+où HODLR compresse\\
+Matrices \Hm\ via \code{hmat-oss} & élevé & incertain & \textbf{non testé} & section~\ref{sec:p-hmat}\\
+\bottomrule
+\end{tabularx}
+\caption{Pistes, par ordre de priorité conseillé.}
+\label{tab:pistes}
+\end{table}
+
+\subsection{Benchmark croisé}\label{sec:p-bench}
+
+Sur les mêmes données (uniformes et CASP, $d=2$ à $9$, $N$ de 5000 à 40\,000), mesurer pour HODLR
+(\code{rrqr}, tol $10^{-6}$), H2Pack et le dense : temps de construction, mémoire, erreur
+$\norm{\Kt-K}_F/\norm{K}_F$, temps d'une perte et d'un gradient, et RMSE de prédiction après entraînement.
+Fixer le nombre de threads et la machine. C'est le seul moyen de trancher les hypothèses du
+tableau~\ref{tab:retours}.
+
+\subsection{Stocker en dense les blocs presque pleins}\label{sec:p-dense}
+
+Un bloc $m\times n$ de rang $r$ coûte $r(m+n)$ nombres compressé et $mn$ en dense. Dès que
+\[
+r > \frac{mn}{m+n}\qquad(\text{soit } r>m/2 \text{ pour un bloc carré}),
+\]
+le dense est moins cher. \code{rrqr} détecte déjà ce cas (il passe alors au bloc entier) mais stocke encore
+$U$ et $V$. Les stocker en dense dans ce cas est une modification locale. La factorisation HODLR a
+cependant toujours besoin d'une forme factorisée du bloc ($K_{12}=K_{12}\cdot I$ en est une, de rang $m$) :
+le gain porte sur la mémoire et le produit ; l'effet sur le temps de factorisation est à mesurer.
+
+\subsection{HODLR comme préconditionneur}\label{sec:p-precond}
+
+Combiner les deux formats au lieu de les fusionner :
+\begin{itemize}
+\item \HH\ (H2Pack) pour le produit $Kx$, précis et rapide grâce à l'admissibilité forte ;
+\item HODLR construit à tolérance lâche ou rang plafonné, donc peu cher, pour \emph{préconditionner} le
+  gradient conjugué : sa factorisation donne une approximation de $K^{-1}$.
+\end{itemize}
+
+\begin{algorithm}[H]
+\caption{Gradient conjugué préconditionné par HODLR (proposition, non testée)}
+\Entree{produit $x\mapsto Kx$ (\HH), HODLR $P\approx K+\delta I$ factorisé, second membre $y$, tolérance $\epsilon$}
+$x\leftarrow0$ ; $r\leftarrow y$ ; $z\leftarrow P^{-1}r$ \tcc*{\code{solve} HODLR}
+$p\leftarrow z$\;
+\While{$\norm{r}>\epsilon\norm{y}$}{
+  $q\leftarrow Kp$ \tcc*{produit \HH}
+  $\alpha\leftarrow r^\top z/p^\top q$ ; $x\leftarrow x+\alpha p$ ; $r'\leftarrow r-\alpha q$\;
+  $z'\leftarrow P^{-1}r'$ ; $\beta\leftarrow r'^\top z'/r^\top z$ ; $p\leftarrow z'+\beta p$ ;
+  $(r,z)\leftarrow(r',z')$\;
+}
+\Return $x\approx K^{-1}y$\;
+\end{algorithm}
+
+Un préconditionneur n'a pas besoin d'être précis, seulement défini positif et proche de $K$ : le problème de
+la perte de définie-positivité devient l'ajout d'un petit décalage $\delta I$. C'est une comparaison naturelle
+avec le préconditionneur AFN de HiGP. Point à vérifier : en dimension 8, un HODLR à rang plafonné peut être un
+mauvais préconditionneur ; seule la mesure du nombre d'itérations le dira.
+
+\subsection{Matrices \Hm\ via hmat-oss}\label{sec:p-hmat}
+
+\code{hmat-oss} (Airbus, logiciel libre) fournit des matrices \Hm\ avec ACA et une factorisation
+\Hm-LU\slb$LDL^\top$, qui donne aussi le log-déterminant. C'est la façon réaliste de tester l'idée « \Hm\ »
+sans l'écrire. Deux réserves : le champ proche devient grand en dimension 8 (section~\ref{sec:mesures}), et
+il faudrait refaire l'interface GP (perte, gradient) autour de cette bibliothèque.
+
+%======================================================================
+\section{Conclusion}
+%======================================================================
+
+\begin{itemize}
+\item La compression RRQR fait ce qu'on attendait d'elle : erreur contrôlée, définie-positivité préservée,
+  gradients justes à tol $10^{-6}$.
+\item En grande dimension, le coût de HODLR vient du \textbf{rang} des blocs entre moitiés voisines, qui est
+  une propriété du noyau et des données ; aucune méthode de compression ne l'évite.
+\item Ce rang dépend des données plus que de la dimension nominale : sur des points uniformes, HODLR ne
+  compresse plus au-delà de $d\approx5$ ; sur les données réelles CASP ($d=9$), il garde 14,5\,\% du dense à
+  $N=16\,000$. Il faut donc mesurer le rang sur chaque jeu de données avant de choisir un format.
+\item L'admissibilité forte accélère la construction et le produit, mais pas la factorisation directe. Sur
+  le plus gros bloc, à précision égale, elle n'a jamais pris moins de mémoire que HODLR, et en a pris plus
+  tant que HODLR compressait encore (condition sur les boîtes englobantes, $N\le8000$, noyau large ou deux fois
+  plus court). Une autre condition d'admissibilité ou un $N$ plus grand pourraient changer ce constat. Elle
+  mène soit à un solveur itératif (ce que fait déjà \HH), soit à une \Hm-Cholesky approchée.
+\item Les priorités : le benchmark croisé avec H2Pack, la comparaison des noyaux par la vraisemblance, et le
+  stockage dense des blocs presque pleins. Le préconditionnement de \HH\ par HODLR est la piste la plus
+  prometteuse pour combiner le travail des deux parties de l'équipe.
+\end{itemize}
+
+%======================================================================
+\section*{Références}
+\addcontentsline{toc}{section}{Références}
+%======================================================================
+\begin{itemize}[leftmargin=*]
+\item S.~Ambikasaran, E.~Darve, \emph{An $O(N\log N)$ fast direct solver for partial hierarchically
+  semi-separable matrices}, J.\ Sci.\ Comput., 2013 ; S.~Ambikasaran et al., \emph{Fast direct methods for
+  Gaussian processes}, IEEE TPAMI, 2016 (HODLRlib).
+\item W.~Hackbusch, \emph{Hierarchical Matrices: Algorithms and Analysis}, Springer, 2015 (matrices \Hm,
+  \Hm-LU).
+\item S.~Börm, \emph{Efficient Numerical Methods for Non-local Operators: \HH-Matrix Compression, Algorithms
+  and Analysis}, EMS, 2010.
+\item H.~Huang, X.~Xing, E.~Chow, \emph{H2Pack: High-performance \HH\ matrix package for kernel matrices using
+  the proxy point method}, ACM TOMS, 2020 ; HiGP (H.~Huang, E.~Chow et al.).
+\item V.~Minden, K.~Ho, A.~Damle, L.~Ying, \emph{A recursive skeletonization factorization based on strong
+  admissibility}, SIAM MMS, 2017.
+\item C.~Eckart, G.~Young, \emph{The approximation of one matrix by another of lower rank}, Psychometrika, 1936.
+\item C.~E.~Rasmussen, C.~K.~I.~Williams, \emph{Gaussian Processes for Machine Learning}, MIT Press, 2006.
+\item M.~L.~Stein, \emph{Interpolation of Spatial Data: Some Theory for Kriging}, Springer, 1999.
+\item D.~Duvenaud, J.~R.~Lloyd, R.~Grosse, J.~B.~Tenenbaum, Z.~Ghahramani, \emph{Structure discovery in
+  nonparametric regression through compositional kernel search}, ICML, 2013.
+\item \code{hmat-oss} : \url{https://github.com/jeromerobert/hmat-oss}.
+\end{itemize}
+
+\end{document}

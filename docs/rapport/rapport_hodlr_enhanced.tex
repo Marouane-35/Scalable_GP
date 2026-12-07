@@ -1,0 +1,848 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[french]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,array,longtable}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[french,ruled,vlined,linesnumbered]{algorithm2e}
+\usepackage[most]{tcolorbox}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[section]{placeins}
+\captionsetup{font=small,labelfont=bf}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\slb}{/\allowbreak}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\newtcolorbox{remarque}[1][]{colback=red!3,colframe=red!55!black,fonttitle=\bfseries,title=#1,sharp corners,boxrule=0.6pt}
+\newtcolorbox{propriete}[1][]{colback=green!3,colframe=green!40!black,fonttitle=\bfseries,title=#1,sharp corners,boxrule=0.6pt}
+\newtcolorbox{resume}[1][]{colback=blue!3,colframe=blue!50!black,fonttitle=\bfseries,title=#1,sharp corners,boxrule=0.6pt}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\abs}[1]{\lvert #1\rvert}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\Kt}{\tilde K}
+\newcommand{\HH}{H\textsuperscript{2}}
+\SetKwProg{Fn}{Fonction}{}{}
+\SetAlgoLined
+
+\title{\textbf{HODLR\_enhanced\_V01}\\[3pt]
+\large La méthode HODLR de HODLRlib, étape par étape,\\ et ce que change la nouvelle bibliothèque}
+\author{Pôle Projet \emph{Scalable GP's} --- partie HODLR}
+\date{5 décembre 2026}
+
+\begin{document}
+\maketitle
+\sloppy
+
+\begin{abstract}
+Ce rapport décrit la bibliothèque \code{HODLR\_enhanced\_V01}, une version modifiée de HODLRlib
+(SAFRAN-LAB/HODLR, commit \code{9bf03b7}, licence MPL-2.0) destinée aux processus gaussiens sur des données
+réelles. La section~\ref{sec:hodlr} rappelle ce qu'est une matrice HODLR. La section~\ref{sec:classique}
+décrit, étape par étape et avec les pseudo-algorithmes, la méthode classique telle qu'elle est codée dans
+HODLRlib : ordre des points, arbre de clusters, compression des blocs, produit, factorisation, résolution et
+déterminant. La section~\ref{sec:nouveau} décrit ce que la nouvelle bibliothèque change : une compression
+RRQR dont l'erreur est contrôlée (exacte ou échantillonnée avec vérification), de nouveaux ordres des points,
+une interface GP complète (perte, gradients, prédiction) et un module Python. La section~\ref{sec:comparaison}
+compare les deux versions, mesures à l'appui, et la section~\ref{sec:fichiers} dit à quoi sert chaque fichier
+de la nouvelle bibliothèque.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Contexte}
+%======================================================================
+
+Un processus gaussien (GP) sur $N$ points $x_1,\dots,x_N\in\mathbb R^d$ manipule la matrice de covariance
+\[
+K = f^2\,k(\norm{x_i-x_j};\,l) + s\,I \;\in\mathbb R^{N\times N},
+\]
+où $l$ est la longueur de corrélation, $f^2$ la variance du signal et $s$ la variance du bruit. Pour
+entraîner le GP, il faut la log-vraisemblance (au signe près)
+\[
+\mathcal L(l,f,s) = \tfrac12\left(y^\top K^{-1}y + \log\det K + N\log 2\pi\right)
+\]
+et son gradient par rapport à $(l,f,s)$. En dense, $K$ coûte $8N^2$ octets (3~Go pour $N=20\,000$) et sa
+factorisation de Cholesky $O(N^3)$ opérations. Les matrices hiérarchiques remplacent les blocs hors
+diagonale de $K$ par des approximations de rang faible. La matrice HODLR est la plus simple d'entre elles :
+c'est celle de HODLRlib, la bibliothèque dont mon rôle dans l'équipe est de fournir une version adaptée.
+
+Le besoin de départ est le suivant. L'ACA de HODLRlib arrête la compression sur une \emph{estimation} de
+l'erreur : on ne peut ni exiger ni vérifier la précision obtenue. Il fallait une compression \textbf{RRQR
+dont l'erreur est contrôlée}, rapide pour un grand nombre de points, avec le choix entre ACA et RRQR, et les
+gradients pour entraîner les hyperparamètres.
+
+%======================================================================
+\section{La matrice HODLR}\label{sec:hodlr}
+%======================================================================
+
+\subsection{Définition}
+
+Une matrice $K\in\mathbb R^{N\times N}$ est HODLR (\emph{Hierarchically Off-Diagonal Low-Rank}) si on peut la
+couper en $2\times2$ blocs
+\[
+K = \begin{pmatrix} K^{(1)}_{1} & U_{1}V_{2}^\top \\[2pt] U_{2}V_{1}^\top & K^{(1)}_{2}\end{pmatrix},
+\qquad U_i, V_i \in\mathbb R^{N/2\times r},\ r\ll N,
+\]
+où les blocs diagonaux $K^{(1)}_{1}$ et $K^{(1)}_{2}$ sont eux-mêmes HODLR, et ainsi de suite jusqu'à des
+blocs de taille $M$ (la taille des feuilles), stockés en dense. La figure~\ref{fig:hodlr} montre la structure
+obtenue sur trois niveaux.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.62]
+  % niveau 0
+  \fill[blue!18] (4,4) rectangle (8,8);
+  \fill[blue!18] (0,0) rectangle (4,4);
+  % niveau 1
+  \fill[blue!30] (2,6) rectangle (4,8);
+  \fill[blue!30] (0,4) rectangle (2,6);
+  \fill[blue!30] (6,2) rectangle (8,4);
+  \fill[blue!30] (4,0) rectangle (6,2);
+  % niveau 2
+  \foreach \i in {0,2,4,6}{
+    \fill[blue!45] (\i+1,8-\i-1) rectangle (\i+2,8-\i);
+    \fill[blue!45] (\i,8-\i-2) rectangle (\i+1,8-\i-1);
+    \fill[red!35] (\i,8-\i-1) rectangle (\i+1,8-\i);
+    \fill[red!35] (\i+1,8-\i-2) rectangle (\i+2,8-\i-1);
+  }
+  \draw[thick] (0,0) rectangle (8,8);
+  \draw (4,0)--(4,8) (0,4)--(8,4);
+  \draw (2,4)--(2,8) (0,6)--(4,6) (6,0)--(6,4) (4,2)--(8,2);
+  \foreach \i in {0,2,4,6}{ \draw (\i+1,8-\i-2)--(\i+1,8-\i) (\i,8-\i-1)--(\i+2,8-\i-1); }
+  \node at (6,6) {\small $U V^\top$};
+  \node at (2,2) {\small $U V^\top$};
+  \node[font=\footnotesize] at (3,7) {$UV^\top$};
+  \node[font=\footnotesize] at (1,5) {$UV^\top$};
+  \node[font=\footnotesize] at (7,3) {$UV^\top$};
+  \node[font=\footnotesize] at (5,1) {$UV^\top$};
+  \begin{scope}[xshift=10cm,yshift=1cm]
+    \fill[red!35] (0,5) rectangle (0.6,5.6); \node[right] at (0.8,5.3) {\small feuille (dense), taille $\le 2M$};
+    \fill[blue!45] (0,4) rectangle (0.6,4.6); \node[right] at (0.8,4.3) {\small bloc de rang faible, niveau 2};
+    \fill[blue!30] (0,3) rectangle (0.6,3.6); \node[right] at (0.8,3.3) {\small bloc de rang faible, niveau 1};
+    \fill[blue!18] (0,2) rectangle (0.6,2.6); \node[right] at (0.8,2.3) {\small bloc de rang faible, niveau 0};
+  \end{scope}
+\end{tikzpicture}
+\caption{Structure HODLR à 3 niveaux ($\kappa=3$, 8 feuilles). \emph{Tous} les blocs hors diagonale sont
+compressés, y compris ceux qui touchent la diagonale : c'est l'admissibilité \emph{faible}.}
+\label{fig:hodlr}
+\end{figure}
+
+\subsection{Admissibilité faible et conséquences}
+
+Dans une matrice $\mathcal H$ ou \HH, un bloc n'est compressé que si les deux groupes de points sont
+\emph{éloignés} (admissibilité forte). HODLR compresse \emph{tous} les blocs hors diagonale, même entre deux
+groupes voisins. C'est ce qui la rend simple : une seule coupe par niveau, pas de liste d'interactions, et une
+factorisation directe en $O(N\log^2N)$. C'est aussi sa limite : le rang d'un bloc entre deux groupes
+voisins croît vite avec la dimension $d$. En dimension 1 ou 2, il reste petit ; en dimension 8 (kin40k), il
+atteint plusieurs milliers (section~\ref{sec:comparaison}).
+
+\subsection{Coûts}
+
+Avec $\kappa=\log_2(N/M)$ niveaux et un rang $r$ par bloc :
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Opération & Coût & Remarque\\
+\midrule
+Mémoire & $O(N r\log N)$ & chaque niveau stocke $2\times N/2\times r$ par nœud, soit $O(Nr)$\\
+Produit $\Kt x$ & $O(N r\log N)$ & \\
+Factorisation & $O(N r^2\log^2 N)$ & Ambikasaran et al.\ (arXiv:1403.6015, 1405.0223)\\
+Résolution & $O(N r\log N)$ & une fois la matrice factorisée ; le déterminant est alors immédiat\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%======================================================================
+\section{La méthode classique de HODLRlib, étape par étape}\label{sec:classique}
+%======================================================================
+
+HODLRlib s'utilise en quatre étapes :
+\begin{enumerate}
+\item l'utilisateur décrit sa matrice en dérivant la classe \code{HODLR\_Matrix} et en codant
+  \code{getMatrixEntry(i, j)}, qui renvoie $K_{ij}$ ;
+\item il ordonne lui-même ses points (fonction \code{getKDTreeSorted}), car HODLR coupe en moitiés
+  d'\emph{indices} ;
+\item il crée l'arbre \code{HODLR(N, M, tol)} et le remplit par \code{assemble(A, méthode, is\_sym, is\_pd)} ;
+\item il appelle \code{factorize()}, puis \code{solve(b)}, \code{logDeterminant()} ou \code{matmatProduct(x)}.
+\end{enumerate}
+
+\subsection{Étape 1 : accès aux coefficients}
+
+La matrice n'est jamais stockée en entier : HODLRlib la lit coefficient par coefficient par la fonction
+virtuelle \code{getMatrixEntry(i, j)} (fichier \code{HODLR\_Matrix.hpp}). Les fonctions \code{getRow},
+\code{getCol} et \code{getMatrix} en dérivent. Le coût de la construction se mesure donc en
+\emph{évaluations du noyau}.
+
+\subsection{Étape 2 : ordre des points (le KD-tree de HODLRlib)}
+
+HODLR coupe chaque nœud en deux moitiés d'indices consécutifs. La qualité de la compression dépend donc
+entièrement de \emph{l'ordre} des points : il faut que les points d'un même bloc d'indices soient proches
+dans l'espace. HODLRlib fournit pour cela \code{getKDTreeSorted} (\code{src/KDTree.cpp}).
+
+\begin{algorithm}[H]
+\caption{\textsc{KDSort}$(X, a)$ --- ordre des points de HODLRlib (\code{getKDTreeSorted})}
+\Entree{points $X\in\mathbb R^{N\times d}$ (une ligne par point), indice de coordonnée $a$ (0 au départ)}
+\Sortie{$X$ réordonné en place}
+\lIf{$N = 1$}{\Return}
+trier les lignes de $X$ par $\abs{X_{\cdot,\,a \bmod d}}$ croissant \tcc*{tri fusion, \emph{valeur absolue}}
+$N_g \leftarrow \lfloor N/2 \rfloor$\;
+\textsc{KDSort}$(X[0:N_g],\ a+1)$\;
+\textsc{KDSort}$(X[N_g:N],\ a+1)$\;
+\end{algorithm}
+
+\begin{remarque}[Deux défauts de cet ordre]
+\begin{itemize}
+\item \textbf{La valeur absolue.} Le tri compare $\abs{x_a}$ (\code{fabs} dans \code{mergeSortedLists}).
+  Sur des données centrées-réduites, $x_a = 2$ et $x_a=-2$ tombent dans la même moitié, alors qu'ils sont
+  aux deux bouts du nuage.
+\item \textbf{Les coordonnées utilisées.} Le niveau $\ell$ coupe selon la coordonnée $\ell \bmod d$, quelle que
+  soit la forme du nuage. En $d=30$ avec 8 niveaux, seules les 8 premières coordonnées servent.
+\end{itemize}
+De plus, le tri est récursif : à chaque niveau, chaque moitié est triée en entier ($O(N\log^2N)$).
+\end{remarque}
+
+\subsection{Étape 3 : l'arbre de clusters}
+
+L'arbre est construit par le constructeur \code{HODLR(N, M, tol)} (\code{src/HODLR.cpp}). Il est
+\emph{binaire, complet et équilibré} : tous les nœuds d'un niveau ont la même taille, à un point près. Il ne
+regarde pas les points : il découpe seulement l'intervalle d'indices $[0, N)$.
+
+\begin{algorithm}[H]
+\caption{Construction de l'arbre de clusters (\code{HODLR::HODLR}, \code{createTree})}
+\Entree{taille $N$, taille de feuille $M$, tolérance $\varepsilon$}
+\Sortie{arbre \code{tree[}$\ell$\code{][}$k$\code{]}, $\ell=0..\kappa$, $k=0..2^\ell-1$}
+$\kappa \leftarrow \lfloor \log(N/M)/\log 2\rfloor$ \tcc*{calcul en flottants dans l'original}
+racine : nœud $(\ell=0, k=0)$, indices $[0, N)$\;
+\For{$\ell = 0, \dots, \kappa-1$}{
+  \ForEach{nœud $\tau=[s, s+n)$ du niveau $\ell$}{
+    $n_1 \leftarrow \lfloor n/2\rfloor$, $n_2\leftarrow n-n_1$\;
+    fils gauche $\tau_1 = [s, s+n_1)$, fils droit $\tau_2 = [s+n_1, s+n)$\tcc*{\code{c\_start}, \code{c\_size}}
+  }
+}
+\end{algorithm}
+
+Chaque nœud interne $\tau$ porte les facteurs des deux blocs hors diagonale qui couplent ses fils :
+$K(\tau_1,\tau_2)\approx U_0V_1^\top$ et $K(\tau_2,\tau_1)\approx U_1V_0^\top$. Chaque feuille porte son bloc
+diagonal dense $K(\tau,\tau)$.
+
+\subsection{Étape 4 : compression des blocs (assemblage)}
+
+\begin{algorithm}[H]
+\caption{Assemblage (\code{HODLR::assemble}, \code{HODLR\_Node::assembleNonLeafNode})}
+\Entree{matrice $A$ (\code{HODLR\_Matrix}), méthode de rang faible, \code{is\_sym}, \code{is\_pd}}
+\For{$\ell = 0, \dots, \kappa-1$}{
+  \ForEach(\tcc*[f]{parallèle OpenMP sur les nœuds}){nœud $\tau$ du niveau $\ell$}{
+    $(U_0, V_1) \leftarrow \textsc{Compresser}\big(A(\tau_1,\tau_2), \varepsilon\big)$\;
+    \eIf{\code{is\_sym}}{
+      $V_0 \leftarrow U_0$, $U_1\leftarrow V_1$ \tcc*{$A(\tau_2,\tau_1) = A(\tau_1,\tau_2)^\top$}
+    }{
+      $(U_1, V_0) \leftarrow \textsc{Compresser}\big(A(\tau_2,\tau_1), \varepsilon\big)$\;
+    }
+  }
+}
+\ForEach{feuille $\tau$}{
+  $K_\tau \leftarrow A(\tau,\tau)$ \tcc*{bloc dense}
+}
+\end{algorithm}
+
+\textsc{Compresser} est l'une des méthodes de la classe \code{LowRank} (\code{src/LowRank.cpp}), choisie par
+une chaîne de caractères. Toutes renvoient $L$ et $R$ avec $A\approx LR^\top$. Le paramètre
+\code{tolerance\_or\_rank} est une tolérance s'il est $<1$, un rang fixé sinon.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lXl}
+\toprule
+Méthode & Principe & Évaluations du bloc\\
+\midrule
+\code{rookPivoting} & ACA partielle (pivot « tour ») : une ligne et une colonne du résidu par étape & $\approx (m+n)r$\\
+\code{queenPivoting} & ACA à pivot complet : évalue la matrice entière & $mn$\\
+\code{SVD} & SVD du bloc entier (\code{BDCSVD}), coupe aux valeurs singulières $<\varepsilon\,\sigma_1$ & $mn$\\
+\code{RRQR} & QR à pivot de colonnes du bloc entier (\code{ColPivHouseholderQR}), coupe aux pivots $<\varepsilon\,\abs{R_{11}}$ & $mn$\\
+\code{rSVD} & SVD randomisée (Halko et al.), \emph{rang fixé obligatoire} & $mn$\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+La méthode utilisée en pratique est l'ACA (\code{rookPivoting}) : c'est la seule qui n'évalue pas le bloc en
+entier. Voici son principe.
+
+\begin{algorithm}[H]
+\caption{ACA partielle de HODLRlib (\code{LowRank::rookPiv}), version simplifiée}
+\Entree{bloc $A$ ($m\times n$) accessible par lignes et colonnes, tolérance $\varepsilon$}
+\Sortie{$u_1,\dots,u_r$, $v_1,\dots,v_r$ avec $A\approx\sum_t u_tv_t^\top$}
+$i \leftarrow 0$ ; $r\leftarrow0$ ; $\nu\leftarrow0$ \tcc*{$\nu$ : estimation de $\norm{A_r}_F^2$}
+\Repeat{$r\,(m+n)\,\norm{u_r}\,\norm{v_r} \le \abs{\text{pivot}}\,\varepsilon\,\nu$ \textbf{ou} $r\ge\min(m,n)$}{
+  $\rho \leftarrow A(i,:) - \sum_{t\le r} u_t(i)\,v_t$ \tcc*{ligne du résidu}
+  $j\leftarrow \arg\max_{j\text{ libre}} \abs{\rho_j}$\;
+  \If{$\abs{\rho_j} < \varepsilon$}{essayer une autre ligne $i$ (bouts de l'intervalle, puis au hasard ou au milieu des lignes déjà prises), 10 essais au plus ; sinon arrêter}
+  $\gamma\leftarrow 1/\rho_j$\;
+  $c \leftarrow A(:,j) - \sum_{t\le r} v_t(j)\,u_t$ \tcc*{colonne du résidu}
+  $i \leftarrow \arg\max_{i\text{ libre}}\abs{c_i}$ \tcc*{prochaine ligne}
+  $u_{r+1}\leftarrow\gamma c$, $v_{r+1}\leftarrow\rho$ ; $r\leftarrow r+1$\;
+  $\nu \leftarrow \nu + \norm{u_r}^2\norm{v_r}^2 + 2\sum_{t<r}\abs{u_t^\top u_r}\,\abs{v_t^\top v_r}$\;
+}
+\lIf{$r\ge\min(m,n)-1$}{renvoyer le bloc entier ($L=A$, $R=I$ ou l'inverse)}
+\end{algorithm}
+
+\begin{remarque}[Pourquoi l'ACA ne contrôle pas l'erreur]
+L'ACA ne voit que les lignes et les colonnes qu'elle a choisies. Le critère d'arrêt compare la dernière
+correction $u_rv_r^\top$ à une estimation de la norme : il suppose que l'erreur restante est de l'ordre de la
+dernière correction. Rien ne le garantit : un groupe de coefficients que l'ACA n'a jamais visité peut garder
+une grande erreur. Dans notre benchmark \HH, l'ACA manquait la précision demandée dans 150 blocs sur 240.
+Les méthodes \code{SVD} et \code{RRQR} d'origine n'aident pas non plus : elles évaluent le bloc entier
+($O(N^2)$ évaluations en tout) et coupent sur la taille relative des pivots ou des valeurs singulières, pas
+sur l'erreur $\norm{A-LR^\top}_F$.
+\end{remarque}
+
+\subsection{Étape 5 : produit matrice-vecteur}
+
+\begin{algorithm}[H]
+\caption{Produit $b=\Kt x$ (\code{HODLR::matmatProduct})}
+$b\leftarrow 0$\;
+\For{$\ell=0,\dots,\kappa-1$}{
+  \ForEach(\tcc*[f]{parallèle}){nœud $\tau$ du niveau $\ell$}{
+    $b[\tau_1] \mathrel{+}= U_0\big(V_1^\top x[\tau_2]\big)$\;
+    $b[\tau_2] \mathrel{+}= U_1\big(V_0^\top x[\tau_1]\big)$\;
+  }
+}
+\ForEach{feuille $\tau$}{$b[\tau]\mathrel{+}= K_\tau\, x[\tau]$\;}
+\end{algorithm}
+
+\subsection{Étape 6 : factorisation}
+
+HODLRlib propose deux factorisations, choisies selon \code{is\_sym} et \code{is\_pd}.
+
+\paragraph{Cas général (\code{HODLR\_NonSPD.cpp}).} On écrit $\Kt = K_\kappa K_{\kappa-1}\cdots K_0$, où
+$K_\kappa$ est la diagonale par blocs des feuilles et chaque $K_\ell$ est diagonale par blocs de matrices de
+la forme $I+UV^\top$ (on « sort » les feuilles, puis chaque niveau, de bas en haut). Chaque facteur
+s'inverse par la formule de Sherman--Morrison--Woodbury :
+\[
+(I+UV^\top)^{-1} = I - U\,(I+V^\top U)^{-1}V^\top ,
+\]
+qui ne demande qu'une LU de taille $2r$.
+
+\paragraph{Cas symétrique défini positif (\code{HODLR\_SPD.cpp}).} C'est le cas d'un GP. HODLRlib calcule une
+factorisation symétrique $\Kt = WW^\top$ (Ambikasaran, O'Neil, Singh, arXiv:1405.0223), avec
+\[
+W = W_\kappa\,T_{\kappa-1}\cdots T_0 ,
+\]
+où $W_\kappa$ est la diagonale par blocs des facteurs de Cholesky des feuilles et chaque $T_\ell$ est
+diagonale par blocs de matrices
+\[
+T_\tau = \begin{pmatrix} I & 0\\ Q_1 R^\top Q_0^\top & I + Q_1(L_\tau - I)Q_1^\top\end{pmatrix},
+\qquad L_\tau L_\tau^\top = I - R^\top R .
+\]
+On vérifie que $T_\tau T_\tau^\top = \begin{pmatrix} I & Q_0RQ_1^\top\\ Q_1R^\top Q_0^\top & I\end{pmatrix}$ :
+c'est le bloc du nœud $\tau$ une fois les niveaux inférieurs « sortis ».
+
+\begin{algorithm}[H]
+\caption{Factorisation symétrique $\Kt=WW^\top$ (\code{HODLR::factorizeSPD})}
+\ForEach{nœud interne $\tau$}{$Q_0^\tau\leftarrow U_0^\tau$, $Q_1^\tau\leftarrow V_1^\tau$\;}
+\ForEach(\tcc*[f]{parallèle}){feuille $\tau$}{
+  Cholesky $K_\tau = L_\tau L_\tau^\top$\;
+  \ForEach{ancêtre $\sigma$ de $\tau$}{
+    remplacer les lignes de $\tau$ dans $Q^\sigma$ par $L_\tau^{-1}Q^\sigma$\tcc*{on « sort » la feuille}
+  }
+}
+\For{$\ell=\kappa-1,\dots,0$}{
+  \ForEach(\tcc*[f]{parallèle}){nœud $\tau$ du niveau $\ell$}{
+    QR : $Q_0 = \hat Q_0R_0$, $Q_1=\hat Q_1R_1$ ; $R\leftarrow R_0R_1^\top$ ($r\times r$)\;
+    Cholesky $L_\tau L_\tau^\top = I - R^\top R$ \tcc*{échoue si $\norm{R}_2\ge1$}
+    \ForEach{ancêtre $\sigma$ de $\tau$}{
+      appliquer $T_\tau^{-1}$ (formule de Woodbury) aux lignes de $\tau$ dans $Q^\sigma$\;
+    }
+  }
+}
+\end{algorithm}
+
+\paragraph{Résolution et déterminant.} $\Kt^{-1}b = W^{-\top}W^{-1}b$ : on applique les $T_\ell^{-1}$ et les
+$L_\tau^{-1}$ dans l'ordre (\code{solveSymmetricFactor}), puis les transposées. Comme $\det T_\tau=\det L_\tau$
+($Q_1$ est orthonormée),
+\[
+\log\det\Kt = 2\sum_{\text{feuilles et nœuds }\tau}\ \sum_i \log (L_\tau)_{ii}.
+\]
+Ce déterminant est \emph{exact} pour la matrice compressée : il n'y a ni gradient conjugué ni estimation
+stochastique (SLQ), contrairement à une approche \HH{} comme HiGP.
+
+\begin{remarque}[Un point faible de l'original]
+Si la compression a fait perdre la définie-positivité, une des factorisations de Cholesky échoue. HODLRlib ne
+teste pas \code{info()} : le calcul continue avec des \code{NaN}, sans message.
+\end{remarque}
+
+%======================================================================
+\section{Ce que change HODLR\_enhanced\_V01}\label{sec:nouveau}
+%======================================================================
+
+La structure HODLR, l'assemblage, le produit et la factorisation de HODLRlib sont gardés. Les changements
+portent sur ce qui manquait pour un GP sur des données réelles :
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lXX}
+\toprule
+Étape & HODLRlib & HODLR\_enhanced\_V01\\
+\midrule
+Ordre des points & \code{getKDTreeSorted} : tri par $\abs{x_a}$, coordonnée $\ell\bmod d$, à appeler soi-même & \code{2means} (défaut), \code{pca}, \code{kd} : coupe à la médiane le long d'une direction adaptée aux données ; intégré\\
+Arbre & $\kappa = \log(N/M)/\log2$ en flottants & $\kappa$ calculé en entiers\\
+Compression & ACA (erreur estimée) ; SVD/RRQR sur bloc entier, coupe sur les pivots & \code{rrqr} : décomposition interpolative, \textbf{erreur $\le\varepsilon\norm{A}_F$ vérifiée}, échantillonnée ; \code{rrqr\_exact} : borne exacte ; \code{aca} gardée\\
+Assemblage & boucle parallèle sur les nœuds (le premier niveau tourne sur 1 thread) & niveaux du haut en série, calcul interne parallèle ; indication de rang d'un niveau au suivant ; statistiques\\
+Factorisation & \code{NaN} silencieux si non défini positif & erreur claire, avec le remède\\
+GP & rien & noyaux gaussien, Matérn 3/2 et 5/2, $\partial K/\partial l$, perte, gradient, prédiction\\
+Python & un rappel Python \emph{par coefficient} & module \code{hodlr\_enhanced}, noyau en C++, GIL relâché\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Nouvel ordre des points (\code{src/Ordering.cpp})}
+
+L'arbre de HODLR coupe chaque nœud en $\lfloor n/2\rfloor$ et $n-\lfloor n/2\rfloor$ indices. Pour que l'ordre
+corresponde exactement à cette coupe, chaque nœud est coupé à la \textbf{médiane} d'une projection sur une
+direction $w$ calculée à partir des points du nœud.
+
+\begin{algorithm}[H]
+\caption{\textsc{Ordonner}$(\text{idx}, \ell)$ --- \code{hodlrOrdering}}
+\Entree{indices idx d'un nœud ($n$ points), niveau $\ell$, nombre de niveaux $\kappa$, méthode}
+\Sortie{idx réordonné en place}
+\lIf{$\ell\ge\kappa$ \textbf{ou} $n<2$}{\Return}
+$S\leftarrow$ idx, ou 2000 points tirés au hasard si $n>2000$\;
+$w\leftarrow$ \textsc{Direction}$(S)$\;
+$p_i \leftarrow \langle x_i, w\rangle$ pour $i\in$ idx\;
+placer les $\lfloor n/2\rfloor$ plus petits $p_i$ en premier \tcc*{\code{nth\_element}, $O(n)$}
+\textsc{Ordonner}(première moitié, $\ell+1$) ; \textsc{Ordonner}(seconde moitié, $\ell+1$)\;
+\end{algorithm}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\code{tree} & \textsc{Direction}$(S)$\\
+\midrule
+\code{kd} & l'axe de coordonnée de plus grande variance sur $S$\\
+\code{pca} & premier axe principal de $S$ (itération de la puissance sur la covariance)\\
+\code{2means} (défaut) & $c_2-c_1$, où $c_1,c_2$ sont les centres de 2-means sur $S$ (initialisés par le point le plus loin d'un point au hasard, puis le plus loin de celui-ci ; 20 itérations au plus)\\
+\code{kd\_hodlrlib} & l'ordre d'origine (tri par $\abs{x_{\ell\bmod d}}$), gardé pour comparer\\
+\code{none} & aucun réordonnement\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Le coût est $O(N d\log N)$ plus $O(2000\,d)$ par nœud. La coupe à la médiane le long de $c_2-c_1$ n'est pas le
+\code{2means} de H2Pack, qui fait des groupes de tailles inégales : ici les deux moitiés ont toujours la taille
+imposée par HODLR. L'ordre est appliqué une fois, à la création de \code{GP(X, ...)} ; tous les vecteurs
+échangés avec l'utilisateur restent dans l'ordre d'origine.
+
+\subsection{Compression RRQR avec erreur contrôlée (\code{src/LowRank\_RRQR.cpp})}
+
+\subsubsection{Décomposition interpolative et erreur exacte}
+
+Soit un bloc $A$ de taille $m\times n$ et $C$ une partie de ses colonnes ($C=A$ dans le cas exact). On fait une
+QR à pivot de colonnes de $C^\top$, que l'on arrête au rang $k$ :
+\[
+C^\top P = Q\begin{pmatrix}R_{11} & R_{12}\\ 0 & R_{22}\end{pmatrix},\qquad R_{11}\in\mathbb R^{k\times k}.
+\]
+Les $k$ premières colonnes de $C^\top P$ sont les \emph{lignes squelettes} $I$ de $C$. En posant
+$Z=R_{11}^{-1}R_{12}$,
+\[
+C^\top P \approx Q\begin{pmatrix}R_{11} & R_{11}Z\\0&0\end{pmatrix} = (C^\top P)_{:,1:k}\begin{pmatrix}I & Z\end{pmatrix},
+\]
+ce qui donne, en transposant, la \textbf{décomposition interpolative}
+\[
+C\approx L\,C(I,:),\qquad L = P\begin{pmatrix}I\\ Z^\top\end{pmatrix}\in\mathbb R^{m\times k}.
+\]
+La différence entre les deux membres est $Q\begin{pmatrix}0&0\\0&R_{22}\end{pmatrix}$, et $Q$ est orthogonale :
+\begin{propriete}[Erreur exacte]
+$\norm{C - L\,C(I,:)}_F = \norm{R_{22}}_F$. La QR s'arrête au premier $k$ tel que
+$\norm{R_{22}}_F\le\varepsilon\norm{C}_F$ : la tolérance est \textbf{atteinte et connue}, pas estimée.
+\end{propriete}
+Le bloc est stocké comme $A\approx LR^\top$ avec $R=A(I,:)^\top$ : ce sont des coefficients de $K$, il n'y a
+pas de facteur $Q$ à garder.
+
+\begin{propriete}[Erreur sur toute la matrice]
+Les blocs hors diagonale de HODLR forment une partition de la partie hors diagonale de $K$, et les feuilles
+sont exactes. Si chaque bloc vérifie $\norm{A_b-\tilde A_b}_F\le\varepsilon\norm{A_b}_F$, alors
+\[
+\norm{K-\Kt}_F^2=\sum_b\norm{A_b-\tilde A_b}_F^2\le\varepsilon^2\sum_b\norm{A_b}_F^2\le\varepsilon^2\norm{K}_F^2 .
+\]
+\end{propriete}
+
+\begin{algorithm}[H]
+\caption{QR à pivot avec arrêt anticipé (\code{pivotedQR})}
+\Entree{$M=C^\top$ ($s\times m$), seuil $\delta=\eta^2\varepsilon^2\norm{C}_F^2$, rang maximal $k_{\max}$}
+\Sortie{rang $k$, permutation $P$, $[R_{11}\ R_{12}]$, $\norm{R_{22}}_F^2$}
+$\nu_c\leftarrow\norm{M_{:,c}}^2$ pour chaque colonne $c$ \tcc*{normes du bloc restant}
+$k\leftarrow0$\;
+\While{$k<k_{\max}$ \textbf{et} $\sum_{c\ge k}\nu_c>\delta$}{
+  $j\leftarrow\arg\max_{c\ge k}\nu_c$ ; échanger les colonnes $k$ et $j$\;
+  réflecteur de Householder $H$ qui annule $M_{k+1:,k}$\;
+  \ForEach(\tcc*[f]{\emph{un seul passage}, parallèle}){colonne $c>k$}{
+    $M_{k:,c}\leftarrow H\,M_{k:,c}$ ; $\nu_c\leftarrow\nu_c-M_{k,c}^2$\;
+    \lIf{$\nu_c\le10^{-8}\times$ sa dernière valeur exacte}{recalculer $\nu_c$ (comme LAPACK \code{xGEQP3})}
+  }
+  $k\leftarrow k+1$ ; tous les 32 pas, recalculer les $\nu_c$ exactement\;
+}
+$\norm{R_{22}}_F^2\leftarrow$ norme exacte du bloc restant\;
+\end{algorithm}
+
+\subsubsection{\code{rrqr\_exact} : le bloc entier}
+
+On prend $C=A$ ($mn$ évaluations), on lance l'algorithme ci-dessus avec $\eta=1$, et la borne
+$\norm{A-\tilde A}_F\le\varepsilon\norm{A}_F$ est exacte. Les lignes squelettes $A(I,:)$ sont déjà dans $C$ : pas
+de nouvelle évaluation. Le prix est la mémoire et le temps : le plus gros bloc fait $(N/2)^2$ coefficients.
+
+\subsubsection{\code{rrqr} : échantillonner, puis vérifier}
+
+Pour un grand $N$, on ne veut pas évaluer chaque bloc en entier. L'idée vient de la note de \textbf{Mohamed
+Chabani} (20 octobre, sur les \emph{sample points} de H2Pack) : construire l'approximation sur un échantillon,
+puis la \emph{vérifier} sur des points de contrôle. Je l'ai appliquée aux blocs HODLR.
+
+\begin{algorithm}[H]
+\caption{\code{rrqr} : décomposition interpolative échantillonnée avec vérification (\code{LowRank::rrqrID})}
+\Entree{bloc $A$ ($m\times n$), tolérance $\varepsilon$, rang du niveau précédent $r_{\text{prec}}$}
+\Sortie{$L$, $R$ avec $A\approx LR^\top$, erreur relative estimée}
+\tcc{1. Ordre de tirage des colonnes, proportionnel à leur importance}
+évaluer $A$ sur 32 lignes au hasard ; $w_c\leftarrow$ norme$^2$ de la colonne $c$ sur ces lignes\;
+ordonner les colonnes par tirage sans remise de probabilité $\propto w_c+0{,}1\,\bar w$ (Efraimidis--Spirakis)\;
+$s\leftarrow\max(96,\ 2r_{\text{prec}}+32)$ ; si $2s\ge n$, $s\leftarrow n$ \tcc*{échantillon trop gros : cas exact}
+\Repeat{succès}{
+  $C\leftarrow$ les $s$ premières colonnes dans cet ordre (seules les nouvelles sont évaluées)\;
+  $(k, P, \norm{R_{22}}_F)\leftarrow\textsc{pivotedQR}(C^\top, \eta=0{,}5)$\;
+  \If{$k > s/2-10$ \textbf{et} $s<n$}{
+    $s\leftarrow\max(2s, 2k+32)$ ; \textbf{recommencer} \tcc*{échantillon $\ge 2k$}
+  }
+  $L\leftarrow P\,[I;\ Z^\top]$ ; $R\leftarrow A(I,:)^\top$ \tcc*{$k\,n$ évaluations}
+  \lIf{$s=n$}{\Return $L,R$ (erreur exacte $\norm{R_{22}}_F$)}
+  \tcc{2. Vérification sur les colonnes non tirées $\bar S$}
+  tirer $t=\max(32, s/4)$ lignes $i$ avec probabilité $q_i\propto\norm{C_{i,:}}^2+0{,}1\,\text{moyenne}$\;
+  $E\leftarrow A(i,\bar S) - L(i,:)R(\bar S,:)^\top$ sur ces lignes\;
+  $\hat e^2\leftarrow\norm{R_{22}}_F^2+\sum_i \frac{\text{nb}_i}{t\,q_i}\norm{E_{i,:}}^2$ ;
+  $\hat a^2\leftarrow\norm{C}_F^2+\sum_i\frac{\text{nb}_i}{t\,q_i}\norm{A(i,\bar S)}^2$\;
+  \eIf{$\hat e^2\le\varepsilon^2\hat a^2$}{succès}{
+    ajouter à l'échantillon les $\max(32,s)$ colonnes de $\bar S$ au plus grand résidu estimé\;
+  }
+}
+\end{algorithm}
+
+Quelques justifications :
+\begin{itemize}
+\item \textbf{Pourquoi tirer les colonnes selon leur norme.} L'erreur d'une décomposition interpolative se
+  concentre là où le bloc est grand, c'est-à-dire sur les points proches de l'autre groupe. Une première
+  version tirait colonnes et lignes uniformément : en $d=2$, elle dépassait la tolérance (jusqu'à
+  $3{,}2\,\varepsilon$ à $\varepsilon=10^{-10}$). Avec le tirage pondéré, l'erreur mesurée contre le dense
+  reste entre $0{,}5$ et $0{,}8\,\varepsilon$ sur tous les cas testés.
+\item \textbf{L'estimateur de vérification est sans biais.} Avec $t$ tirages de probabilité $q_i$,
+  $\mathbb E\big[\sum_i\frac{\text{nb}_i}{t\,q_i}\norm{E_{i,:}}^2\big] = \sum_i\norm{E_{i,:}}^2$ : c'est l'erreur
+  sur les colonnes non tirées. L'erreur sur les colonnes tirées, elle, est connue exactement
+  ($\norm{R_{22}}_F$).
+\item \textbf{Marge de sécurité.} La QR sur l'échantillon s'arrête à $0{,}5\,\varepsilon$, pour laisser de la
+  place à l'erreur sur les colonnes non vues.
+\item \textbf{Échantillon d'au moins $2k$.} Si le rang trouvé approche la taille de l'échantillon, les lignes
+  choisies « collent » aux colonnes tirées mais pas aux autres, et la vérification échoue : on agrandit
+  d'abord.
+\item \textbf{Retour au cas exact.} Si l'échantillon couvre la moitié du bloc ou plus, échantillonner
+  n'économise plus rien : on prend le bloc entier, et la borne devient exacte.
+\item \textbf{Indication de rang.} Le rang maximal d'un niveau sert de point de départ au niveau suivant
+  ($s_0=\max(96, 2r_{\text{prec}}+32)$), ce qui évite la plupart des agrandissements.
+\item \textbf{Reproductibilité.} Le générateur aléatoire de chaque bloc est initialisé à partir de la graine
+  et de la position du bloc : le résultat ne dépend pas de l'ordre d'exécution des threads.
+\end{itemize}
+
+\textbf{Coût.} Quand le rang est petit devant le bloc, environ $(m+n)(2k+\text{marge})$ évaluations au lieu
+de $mn$. La garantie est \emph{statistique} : elle a tenu sur tous les cas testés, mais ce n'est pas une
+borne. \code{rrqr\_exact} donne la borne exacte quand on peut se le permettre.
+
+\subsection{Assemblage et factorisation}
+
+\begin{itemize}
+\item \textbf{Parallélisme.} Dans l'original, la boucle OpenMP porte sur les nœuds : au niveau 0, il n'y a
+  qu'un nœud, donc le plus gros bloc est compressé sur un seul thread. Désormais, un niveau qui a moins de
+  nœuds que de threads est traité nœud par nœud, et c'est le calcul interne (évaluation des coefficients,
+  QR) qui est parallèle. La boucle OpenMP imbriquée de \code{getMatrix} est supprimée.
+\item \textbf{Statistiques.} Après l'assemblage, \code{getStats()} donne pour chaque niveau le rang maximal, la
+  somme des rangs, l'erreur estimée la plus grande, ainsi que la mémoire, le nombre d'évaluations du noyau
+  (compteur atomique dans \code{HODLR\_Matrix}) et le temps.
+\item \textbf{Perte de la définie-positivité.} Les deux Cholesky de \code{factorizeSPD} sont vérifiées. En cas
+  d'échec, \code{factorize()} lève une erreur qui donne le niveau et le remède : baisser $\varepsilon$ ou
+  augmenter $s$. Une condition suffisante (pessimiste) pour l'éviter est
+  $\varepsilon\norm{K}_F<\lambda_{\min}(K)$, avec $\lambda_{\min}\ge s$, soit
+  $\varepsilon< s/\norm{K}_F\approx s/(f^2N)$.
+\end{itemize}
+
+\subsection{Interface GP (\code{GP\_HODLR.hpp/.cpp})}
+
+\subsubsection{Noyaux et dérivées}
+
+Avec $r=\norm{x-x'}$ et $a=\sqrt3\,r/l$ (Matérn 3/2) ou $a=\sqrt5\,r/l$ (Matérn 5/2) :
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Noyau & $k(r;l)$ & $\partial k/\partial l$\\
+\midrule
+\code{gaussian} & $e^{-r^2/(2l^2)}$ & $k\,r^2/l^3$\\
+\code{matern32} & $(1+a)e^{-a}$ & $a^2e^{-a}/l$\\
+\code{matern52} & $(1+a+a^2/3)e^{-a}$ & $a^2(1+a)e^{-a}/(3l)$\\
+\bottomrule
+\end{tabular}
+\end{center}
+La matrice est $K=f^2k+sI$ ; la classe \code{GPKernelMatrix} calcule ses coefficients en C++, ou ceux de
+$\partial K/\partial l=f^2\,\partial k/\partial l$.
+
+\subsubsection{Construction}
+
+\code{build(kernel, l, f, s, tol, method, with\_grad)} construit et factorise la matrice HODLR de $K$, puis, si
+\code{with\_grad}, une seconde matrice HODLR pour $\partial K/\partial l$, sur le même arbre (elle n'est pas
+factorisée : on n'en fait que des produits).
+
+\subsubsection{Perte et gradient}
+
+Avec $\alpha=K^{-1}y$, et pour $\theta\in\{l,f,s\}$ :
+\[
+\frac{\partial\mathcal L}{\partial\theta}=\frac12\Big(\operatorname{tr}\big(K^{-1}\partial_\theta K\big)-\alpha^\top\partial_\theta K\,\alpha\Big).
+\]
+On n'a pas besoin d'une matrice HODLR par paramètre :
+\[
+\partial_f K = \tfrac2f\,(K-sI),\qquad \partial_s K = I,
+\]
+donc pour $f$ et $s$ il suffit de $\operatorname{tr}(K^{-1})$, $y^\top\alpha$ et $\alpha^\top\alpha$ :
+\[
+\frac{\partial\mathcal L}{\partial f}=\frac1f\Big(N-s\operatorname{tr}(K^{-1}) - y^\top\alpha + s\,\alpha^\top\alpha\Big),\qquad
+\frac{\partial\mathcal L}{\partial s}=\frac12\Big(\operatorname{tr}(K^{-1})-\alpha^\top\alpha\Big).
+\]
+Les traces sont estimées par la méthode de Hutchinson : pour des vecteurs $z_j$ à coefficients $\pm1$,
+$\operatorname{tr}(B)=\mathbb E[z^\top Bz]$.
+
+\begin{algorithm}[H]
+\caption{Perte et gradient (\code{GP\_HODLR::lossAndGrad})}
+\Entree{$y$, nombre de sondes $p$ (32 par défaut)}
+\Sortie{$\mathcal L$, $\partial_l\mathcal L$, $\partial_f\mathcal L$, $\partial_s\mathcal L$}
+$\alpha\leftarrow\Kt^{-1}y$ ; $\log\det\Kt$ \tcc*{exacts pour la matrice compressée}
+$Z\leftarrow$ matrice $N\times p$ de $\pm1$ au hasard\;
+$Y\leftarrow\Kt^{-1}Z$ \tcc*{une seule résolution à $p$ seconds membres}
+$D\leftarrow\widetilde{\partial_lK}\,Z$\;
+$t_1\leftarrow\frac1p\sum_j z_j^\top Y_{:,j}$ \tcc*{$\approx\operatorname{tr}(K^{-1})$}
+$t_2\leftarrow\frac1p\sum_j D_{:,j}^\top Y_{:,j}$ \tcc*{$\approx\operatorname{tr}(K^{-1}\partial_lK)$, $K$ symétrique}
+$\mathcal L\leftarrow\frac12(y^\top\alpha+\log\det\Kt+N\log2\pi)$\;
+$\partial_l\mathcal L\leftarrow\frac12\big(t_2-\alpha^\top\widetilde{\partial_lK}\alpha\big)$\;
+$\partial_f\mathcal L\leftarrow\frac1f\big(N-s\,t_1-y^\top\alpha+s\,\alpha^\top\alpha\big)$ ;
+$\partial_s\mathcal L\leftarrow\frac12\big(t_1-\alpha^\top\alpha\big)$\;
+\end{algorithm}
+
+Avec \code{exact\_trace=True}, les traces sont calculées sur les vecteurs de la base canonique (par blocs de
+256) : c'est cher ($N$ résolutions), mais exact, et sert aux tests.
+
+\subsubsection{Prédiction}
+
+Pour des points test $X_*$, avec $k_*=f^2k(X,x_*)$ :
+\[
+\mu_* = k_*^\top\alpha,\qquad \sigma_*^2 = f^2 - k_*^\top K^{-1}k_* \;(+\,s\text{ si \code{include\_noise}}).
+\]
+Les $k_*$ sont calculés par paquets de 256 points test, pour ne jamais former la matrice $N\times N_*$ entière.
+
+\subsubsection{Estimation de l'erreur}
+
+\code{estimate\_error(n\_rows)} tire un vecteur gaussien $x$ et des lignes $i$ au hasard, et compare
+$(\Kt x)_i$ au calcul exact $(Kx)_i$. Comme $\mathbb E\norm{Ex}^2=\norm{E}_F^2$ pour $x$ gaussien, cela estime
+$\norm{\Kt-K}_F/\norm{K}_F$ en $O(n_{\text{rows}}N)$ évaluations.
+
+\subsection{Module Python et exemple d'entraînement}
+
+Le module \code{hodlr\_enhanced} (pybind11) expose la classe \code{GP}. Le noyau est calculé en C++ avec
+OpenMP, et le verrou global de Python (GIL) est relâché pendant les calculs. L'interface Python d'origine
+appelait une fonction Python pour chaque coefficient, ce qui la rendait inutilisable à grand $N$.
+
+\begin{small}\begin{verbatim}
+import hodlr_enhanced as he
+gp = he.GP(X, leaf_size=256, tree="2means", seed=0)    # l'arbre est construit une fois
+gp.build("gaussian", l=0.8, f=1.0, s=1e-2, tol=1e-6, method="rrqr", with_grad=True)
+L, dl, df, ds = gp.loss_grad(y, n_probes=32)
+mean, var = gp.predict(Xtest, y)
+\end{verbatim}
+\end{small}
+
+\code{python/example/train\_gp.py} entraîne $(l,f,s)=\text{softplus}(\theta)$ avec Adam : à chaque pas, il
+reconstruit $K$ et $\partial K/\partial l$ (car $l$ change), calcule perte et gradient, applique la règle de
+dérivation de softplus ($\times\,\sigma(\theta)$) et divise par $N$. Si la matrice n'est plus définie positive
+(le bruit $s$ diminue pendant l'entraînement), il recommence avec $\varepsilon/10$.
+
+%======================================================================
+\section{Comparaison et mesures}\label{sec:comparaison}
+%======================================================================
+
+Mesures faites sous Windows (8 threads, MSYS2 g++), noyau gaussien, $s=10^{-2}$. L'erreur est
+$\norm{\Kt-K}_F/\norm{K}_F$. Les autotests passent aussi sous Linux (GitHub Codespace).
+
+\subsection{Le contrôle de l'erreur}
+
+\begin{center}
+\begin{tabular}{lllll}
+\toprule
+Cas & $\varepsilon$ & \code{rrqr} & \code{rrqr\_exact} & \code{aca}\\
+\midrule
+$N=6000$, $d=2$ (échant.) & $10^{-6}/10^{-8}/10^{-10}$ & $0{,}67/0{,}54/0{,}54\,\varepsilon$ & -- & --\\
+$N=6000$, $d=3$ (échant.) & $10^{-6}/10^{-8}/10^{-10}$ & $0{,}63/0{,}67/0{,}79\,\varepsilon$ & -- & --\\
+$N=3000$, $d=6$, 4 amas & $10^{-4}$ & $0{,}85\,\varepsilon$, 48\,\% du dense & $0{,}85\,\varepsilon$, 48\,\% & $0{,}18\,\varepsilon$, 68\,\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\code{rrqr} reste sous la tolérance dans tous les cas, avec la mémoire la plus faible. L'ACA est ici plus
+précise que demandé, mais avec 40\,\% de mémoire en plus, et rien ne le garantit : sur un autre jeu
+($N=20\,000$, $d=3$, $\varepsilon=10^{-6}$), elle dépasse la tolérance ($1{,}3\cdot10^{-6}$).
+
+\subsection{Temps de construction ($K$ et $\partial K/\partial l$)}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{Xllll}
+\toprule
+Données & Méthode & Temps & Mémoire $K$ + $\partial_lK$ (dense) & Erreur\\
+\midrule
+Uniformes, $d=3$, $N=20\,000$, $\varepsilon=10^{-6}$ & \code{rrqr} & 46 s & 217 + 258 Mo (3052) & $7{,}4\cdot10^{-7}$ \\
+ & \code{aca} & 17,5 s & 239 + 357 Mo & $1{,}3\cdot10^{-6}$ (au-dessus)\\
+kin40k, $d=8$, $N=10\,000$, $\varepsilon=10^{-4}$ & \code{rrqr} & 79 s & 384 + 475 Mo (763) & $9{,}3\cdot10^{-5}$\\
+ & \code{aca} & 241 s & -- & non définie positive\\
+kin40k, $N=20\,000$, $\varepsilon=10^{-6}$ & \code{rrqr} & 984 s & 2321 + 2622 Mo (3052) & $9{,}9\cdot10^{-7}$\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+En petite dimension, \code{rrqr} est 2 à 3 fois plus lent que l'ACA quand celle-ci marche, mais il respecte la
+tolérance avec moins de mémoire. En dimension 8, il est plus rapide, et l'ACA perd la définie-positivité.
+
+\subsection{Précision du GP selon la tolérance}
+
+\code{bench/accuracy\_vs\_tol.py}, $N=3000$, $d=4$, $l=0{,}5$, écart relatif au calcul dense :
+\begin{center}
+\begin{tabular}{lllll}
+\toprule
+$s$ & $\varepsilon$ & perte & gradient $(l,f,s)$ & moyenne prédite\\
+\midrule
+$10^{-2}$ & $10^{-4}$ & $10^{-5}$ & \textbf{0,4 à 7 (faux)} & $10^{-1}$\\
+$10^{-2}$ & $10^{-6}$ & $3\cdot10^{-6}$ & $2\cdot10^{-5}$ à $10^{-4}$ & $5\cdot10^{-5}$\\
+$10^{-2}$ & $10^{-8}$ & $10^{-9}$ & $10^{-8}$ à $2\cdot10^{-7}$ & $3\cdot10^{-7}$\\
+$10^{-1}$ & $10^{-4}$ & $10^{-4}$ & $10^{-4}$ à $5\cdot10^{-3}$ & $5\cdot10^{-4}$\\
+$10^{-1}$ & $10^{-6}$ & $4\cdot10^{-7}$ & $2\cdot10^{-7}$ à $6\cdot10^{-6}$ & $4\cdot10^{-6}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+Le gradient passe deux fois par $K^{-1}$ : il est bien plus sensible à la compression que la perte. Avec
+$s\approx10^{-2}$, il faut $\varepsilon\le10^{-6}$ pour entraîner ; c'est la valeur par défaut.
+
+\subsection{Limites}
+
+\begin{resume}[À retenir avant les simulations]
+\begin{itemize}
+\item \textbf{HODLR compresse mal en grande dimension}, à cause de l'admissibilité faible. Sur kin40k
+  ($d=8$, $N=20\,000$), les rangs atteignent 6735 pour des blocs de 10\,000 et la matrice garde 76\,\% de la
+  mémoire du dense ; une construction prend 16 minutes. Entraîner sur kin40k complet n'est pas réaliste : il
+  faut un sous-échantillon ($N\le10\,000$) ou des données de dimension intrinsèque plus faible. Le \HH{} de
+  notre benchmark (admissibilité forte) descendait à 17\,\% sur ces données.
+\item Quand le rang approche la moitié du bloc, \code{rrqr} traite le bloc entier : le coût reste en $O(N^2)$
+  évaluations, et le plus gros bloc demande $2(N/2)^2\times8$ octets (1,6~Go à $N=20\,000$).
+\item La garantie de \code{rrqr} est statistique ; \code{rrqr\_exact} donne la borne exacte.
+\item Chaque pas d'entraînement reconstruit $K$ et $\partial_lK$ ; c'est la construction qui domine.
+\item Le gradient est bruité par Hutchinson (quelques \% à 32 sondes) ; la perte est exacte.
+\item Amélioration possible, non faite : stocker en dense un bloc dont le rang dépasse $mn/(m+n)$.
+\end{itemize}
+\end{resume}
+
+%======================================================================
+\section{À quoi sert chaque fichier}\label{sec:fichiers}
+%======================================================================
+
+Légende : \textbf{N} = nouveau, \textbf{M} = modifié, \textbf{O} = d'origine, inchangé.
+
+\subsection{Cœur C++}
+
+\begin{longtable}{L{4.3cm}cp{10.2cm}}
+\toprule
+Fichier & & Rôle\\
+\midrule
+\endhead
+\code{include\slb{}HODLR\_\allowbreak{}Matrix.hpp}, \code{src\slb{}HODLR\_\allowbreak{}Matrix.cpp} & M & Classe de base de la matrice à compresser : \code{getMatrixEntry(i, j)} à dériver, \code{getRow}, \code{getCol}, \code{getMatrix}. Ajouts : \code{getEntries(lignes, colonnes)}, compteur atomique des évaluations, destructeur virtuel, suppression de l'OpenMP imbriqué.\\
+\code{include\slb{}HODLR\_\allowbreak{}Node.hpp}, \code{src\slb{}HODLR\_\allowbreak{}Node.cpp} & M & Un nœud de l'arbre : intervalle d'indices, fils, facteurs $U$, $V$, bloc dense des feuilles, facteurs de la factorisation. Ajout : l'erreur estimée de chaque bloc (\code{err\_est}).\\
+\code{include\slb{}HODLR.hpp}, \code{src\slb{}HODLR.cpp} & M & L'arbre HODLR : construction, assemblage, produit, choix de la factorisation. Ajouts : nombre de niveaux en entiers (\code{numberOfLevels}), parallélisme des premiers niveaux, indication de rang, graine, statistiques (\code{getStats}).\\
+\code{src\slb{}HODLR\_\allowbreak{}SPD.cpp} & M & Factorisation symétrique $\Kt=WW^\top$, résolution, log-déterminant, facteur $W$. Ajout : détection de l'échec de Cholesky et erreur claire.\\
+\code{src\slb{}HODLR\_\allowbreak{}NonSPD.cpp} & O & Factorisation du cas général (produit de facteurs $I+UV^\top$, Woodbury), résolution, déterminant.\\
+\code{include\slb{}LowRank.hpp}, \code{src\slb{}LowRank.cpp} & M & Méthodes de compression d'un bloc : ACA (\code{rookPivoting}), \code{queenPivoting}, \code{SVD}, \code{RRQR} et \code{rSVD} d'origine. Ajouts : aiguillage vers \code{rrqr}, \code{rrqr\_exact} et l'alias \code{aca}, réglages de l'échantillonnage, compteurs.\\
+\code{src\slb{}LowRank\_\allowbreak{}RRQR.cpp} & N & La nouvelle compression : QR à pivot avec arrêt anticipé, matrice d'interpolation, \code{rrqrID} (cas exact, et échantillonné avec vérification).\\
+\code{include\slb{}Ordering.hpp}, \code{src\slb{}Ordering.cpp} & N & Ordres des points : \code{2means}, \code{pca}, \code{kd}, \code{kd\_hodlrlib}, \code{none}.\\
+\code{include\slb{}KDTree.hpp}, \code{src\slb{}KDTree.cpp} & O & L'ordre d'origine (\code{getKDTreeSorted}), gardé pour la compatibilité.\\
+\code{include\slb{}GP\_\allowbreak{}HODLR.hpp}, \code{src\slb{}GP\_\allowbreak{}HODLR.cpp} & N & Interface GP : noyaux et dérivées, \code{GPKernelMatrix}, classe \code{GP\_HODLR} (construction, produit, résolution, log-déterminant, perte, gradient, prédiction, estimation de l'erreur, statistiques).\\
+\code{src\slb{}plot\_\allowbreak{}tree.py} & O & Dessin des rangs des blocs (appelé par \code{HODLR::plotTree}).\\
+\bottomrule
+\end{longtable}
+
+\subsection{Python}
+
+\begin{longtable}{L{4.3cm}cp{10.2cm}}
+\toprule
+Fichier & & Rôle\\
+\midrule
+\endhead
+\code{python\slb{}wrapper\slb{}pyhodlr\_\allowbreak{}enhanced.cpp} & N & Module \code{hodlr\_enhanced} (pybind11) : classe \code{GP} et ses méthodes, \code{stats} renvoyé en dictionnaire, GIL relâché.\\
+\code{python\slb{}test\slb{}test\_\allowbreak{}enhanced.py} & N & Autotest Python : compare le module au calcul dense avec numpy.\\
+\code{python\slb{}example\slb{}train\_\allowbreak{}gp.py} & N & Exemple complet : lecture d'un CSV, normalisation, Adam sur $(l,f,s)$, reprise avec une tolérance plus fine, prédiction et RMSE.\\
+\code{python\slb{}wrapper\slb{}pyhodlrlib.cpp}, \code{python\slb{}setup.py}, \code{python\slb{}CMakeLists.txt}, \code{python\slb{}pybind11} & O & Interface Python d'origine (\code{pyhodlrlib}), non utilisée par la nouvelle bibliothèque.\\
+\code{python\slb{}example\slb{}example*.py}, \code{python\slb{}test\slb{}test\_\allowbreak{}HODLR.py} & O & Exemples et test de l'interface d'origine.\\
+\bottomrule
+\end{longtable}
+
+\subsection{Tests, mesures, compilation}
+
+\begin{longtable}{L{4.3cm}cp{10.2cm}}
+\toprule
+Fichier & & Rôle\\
+\midrule
+\endhead
+\code{tests\slb{}test\_\allowbreak{}enhanced.cpp} & N & Autotest C++ (37 vérifications) : dérivées des noyaux, erreur de compression contre le dense, ordres, résolution et déterminant, perte et gradient, prédiction, cas limites.\\
+\code{bench\slb{}accuracy\_\allowbreak{}vs\_\allowbreak{}tol.py} & N & Écart au dense de la perte, du gradient et de la prédiction selon $\varepsilon$, $s$ et la méthode.\\
+\code{bench\slb{}perf\_\allowbreak{}kin40k.py} & N & Temps, mémoire et erreur sur kin40k.\\
+\code{bench\slb{}perf\_\allowbreak{}synthetic.py} & N & Idem sur des données uniformes.\\
+\code{bench\slb{}error\_\allowbreak{}check\_\allowbreak{}20k.py} & N & Erreur de \code{rrqr} et \code{aca} à $N=20\,000$.\\
+\code{CMakeLists.txt} & M & Compilation : bibliothèque statique \code{hodlr\_enhanced\_core}, autotest, module Python ; options \code{BUILD\_PYTHON}, \code{BUILD\_ORIGINAL\_EXAMPLES}, \code{EIGEN\_PATH}. Sans \code{-ffast-math}.\\
+\code{scripts\slb{}self\_\allowbreak{}check.sh} & N & Vérification en une commande sous Linux/WSL : contrôle des dépendances Python, compilation, autotests C++ et Python.\\
+\code{build\_\allowbreak{}win.sh} & N & Compilation directe sous Windows (MSYS2), sans CMake.\\
+\code{Dockerfile}, \code{.devcontainer\slb{}devcontainer.json} & N & Environnement Linux prêt à l'emploi (Docker, GitHub Codespaces).\\
+\code{third\_\allowbreak{}party\slb{}eigen} & N & Eigen 3.4.0 (en-têtes seulement), fourni pour n'avoir rien à installer.\\
+\code{.gitattributes}, \code{.gitignore} & N/M & Fins de ligne Unix pour les scripts ; fichiers de compilation ignorés.\\
+\code{examples/}, \code{test/}, \code{fortran/}, \code{docs\slb{}source}, \code{install.sh}, \code{.travis.yml} & O & Exemples, test, interface Fortran, documentation et intégration continue d'origine (\code{examples/} et \code{test/} se compilent avec \code{-DBUILD\_ORIGINAL\_EXAMPLES=ON}).\\
+\bottomrule
+\end{longtable}
+
+\subsection{Documentation}
+
+\begin{longtable}{L{4.3cm}cp{10.2cm}}
+\toprule
+Fichier & & Rôle\\
+\midrule
+\endhead
+\code{README\_\allowbreak{}HODLR\_\allowbreak{}enhanced.md} & N & Installation, utilisation, choix des réglages, ce qui a été vérifié.\\
+\code{NOTE\_\allowbreak{}MODIFICATIONS.md} & N & Liste des changements par rapport à HODLRlib, et leurs raisons.\\
+\code{docs\slb{}rapport\slb{}rapport\_\allowbreak{}hodlr\_\allowbreak{}enhanced.tex} & N & Ce rapport.\\
+\code{README.md}, \code{License.md}, \code{CONTRIBUTING.md} & O & Documentation et licence (MPL-2.0) de HODLRlib.\\
+\bottomrule
+\end{longtable}
+
+\section*{Références}
+\begin{itemize}
+\item S.~Ambikasaran, D.~Foreman-Mackey, L.~Greengard, D.~W.~Hogg, M.~O'Neil, \emph{Fast direct methods for
+  Gaussian processes}, arXiv:1403.6015.
+\item S.~Ambikasaran, M.~O'Neil, K.~R.~Singh, \emph{Fast symmetric factorization of hierarchical matrices with
+  applications}, arXiv:1405.0223.
+\item S.~Ambikasaran, K.~R.~Singh, S.~S.~Sankaran, \emph{HODLRlib: A Library for Hierarchical Matrices}, JOSS
+  4(34), 1167, 2019.
+\item M.~Gu, S.~C.~Eisenstat, \emph{Efficient algorithms for computing a strong rank-revealing QR
+  factorization}, SIAM J.\ Sci.\ Comput.\ 17(4), 1996.
+\item N.~Halko, P.-G.~Martinsson, J.~A.~Tropp, \emph{Finding structure with randomness}, SIAM Review 53(2), 2011.
+\item M.~F.~Hutchinson, \emph{A stochastic estimator of the trace of the influence matrix for Laplacian
+  smoothing splines}, 1990.
+\item M.~Chabani, note du 20 octobre sur les \emph{sample points} de H2Pack (document interne).
+\end{itemize}
+
+\end{document}
